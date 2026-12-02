@@ -3,6 +3,345 @@
 Novedades por versión. Maceta te avisará automáticamente después de
 actualizar con un popup mostrando lo que cambió desde tu versión anterior.
 
+## 0.9.0 — 2026-12-01
+
+- **Nueva pestaña Estadísticas → 📉 Cortes.** Un gráfico con **dónde cae
+  el corte espectral de tu música**, para elegir el umbral de FAKE
+  mirando tus canciones en vez de a ojo:
+  - Barras **rojas** por debajo del umbral y **verdes** por encima, con
+    las referencias de 128 / 192 / 320 kbps marcadas.
+  - Una **barra deslizante** para mover el umbral: el recuento se
+    actualiza mientras la arrastras («con 19500 Hz quedarían 5844 FAKE de
+    13175, el 44 %»).
+  - Una tabla con lo que marcaría cada umbral típico (16000, 18000,
+    19000, 19500, 20000, 20500).
+  - **«Usar este umbral» no re-analiza nada**: el corte ya está medido,
+    así que los veredictos se recalculan al instante.
+
+
+
+- **Las fichas de la galería van por colores.** El borde dice el estado
+  sin tener que leer nada: **verde** las que están bien (OK/LOSSLESS),
+  **rojo** las FAKE, **ámbar** las sustituidas o a revisar, **gris** las
+  que no has analizado todavía.
+- **Y enseñan los datos**: veredicto con su corte en grande y, debajo,
+  formato · bitrate · duración · BPM.
+- Al seleccionar, el fondo se pone azul pero **el borde sigue diciendo el
+  veredicto**, así no pierdes de vista qué es cada cosa.
+
+
+
+- **Los espectros de la galería ya no se calculan dos veces.** Ahora,
+  **al analizar una canción se guarda su curva** (unos KB), así que la
+  galería la dibuja al instante en vez de volver a decodificar el audio.
+  Lo que analices a partir de ahora aparece de inmediato; lo ya
+  analizado se calcula una sola vez la primera vez que lo mires.
+- **A− / A+ cambian el tamaño de los espectros.** En la vista de
+  espectros esos mismos botones pasan de 3 por fila (de serie) a 4, 5 o
+  6 (más pequeños) o a 2 y 1 (más grandes). Las miniaturas se redibujan
+  al momento —no hay que volver a leer el audio— y el tamaño elegido se
+  recuerda.
+- Las miniaturas se reparten el ancho exacto de la ventana: ni huecos ni
+  columnas cortadas.
+
+
+
+- **Vista de espectros.** Junto a los A−/A+ hay dos botones nuevos:
+  **☰ lista** y **📈 espectros**. En la vista de espectros cada canción
+  es una ventanita con su espectro dibujado —**3 por fila**, scroll hacia
+  abajo— con el muro marcado en rojo y guías a 16 / 19 / 20,5 kHz. Un
+  transcode canta a simple vista: no hay que abrir nada.
+  - Se dibujan solos en segundo plano y **se guardan en caché**: la
+    segunda vez aparecen al instante.
+  - Enseña lo que tengas filtrado (el chip FAKE, un filtro de texto…),
+    de 60 en 60 con un botón «Ver más».
+  - **Se selecciona igual que en la lista**: clic, ⌘+clic para añadir o
+    quitar y ⇧+clic para un rango. Y lo que marques aquí **sigue marcado
+    si cambias a la lista** (y al revés), así que los botones de abajo
+    (bajar, sustituir, ✅/❌, borrar) funcionan con lo que elijas en
+    cualquiera de las dos vistas.
+  - Doble clic abre el espectro grande de siempre.
+
+
+
+- **Las pestañas de Opciones ya no se cortan.** Si el panel es más largo
+  que la ventana aparece una barra y se baja con la rueda: antes lo
+  último de cada pestaña quedaba fuera de alcance en pantallas pequeñas.
+- **Botón «⋯» en Biblioteca.** Todo lo que no cabe como botón vive ahí:
+  columnas, colores, analizar todas, re-analizar, los ✅/❌ de
+  Sustituidas, limpiar duplicados, vaciar archivo/ y calcular
+  estadísticas. Así se pueden añadir acciones sin que la fila reviente.
+- **Los GB libres son un botón.** Clic en el indicador de espacio de
+  abajo a la derecha y se abre directamente «Vaciar archivo/».
+
+
+
+- **Arreglada la detección del corte: se acabaron los FAKE falsos.**
+  Maceta medía dónde se acaba la señal comparándola con el **pico** del
+  espectro — que son los graves, 60-80 dB por encima de los agudos. Con
+  eso, una canción con el muro clavado en 20 kHz (un 320 impecable) se
+  declaraba cortada a 15 kHz y acababa marcada **FAKE**.
+  Ahora se mide en dos pasos: primero se mira si hay muro de verdad
+  (comparando los medios con el suelo de ruido del extremo) y luego se
+  localiza en la caída más brusca. Clava el corte con un error de
+  decenas de hercios donde antes se iba miles.
+  - **Las canciones ya analizadas conservan el corte viejo.** Para
+    aprovechar esto en lo que ya tienes: chip **FAKE** → Cmd+A →
+    **🔄 Re-analizar**. Muchas pasarán a Listas.
+- **🗑 Vaciar archivo/ ahora está en el menú Biblioteca**, además de en
+  Opciones → Descargas. (Estaba, pero había que encontrarlo.)
+
+
+
+- **Nuevo: 🗑 Vaciar archivo…** (Preferencias → Opciones → Análisis).
+  La carpeta `archivo/` solo crecía —cada sustitución deja ahí el
+  original— y nadie sabía cuánto ocupaba. Ahora te dice el tamaño y
+  reparte lo que hay en tres grupos:
+  - **las que ya no aportan**: copias repetidas y originales cuya canción
+    ya tienes en la biblioteca,
+  - las de **baja calidad**,
+  - las **buenas sin duplicar** (las que «🧹 Limpiar archivo» devolvería).
+
+  Con un botón tiras el primer grupo. **Todo va a la papelera**, no se
+  borra: el espacio se recupera al vaciarla y mientras tanto se deshace
+  desde el Finder.
+
+
+
+- **El espectro vuelve a salir al hacer doble clic.** Tras reabrir Maceta
+  no salía nunca: el índice guarda el BPM y el corte, pero no el espectro
+  entero (serían megas por canción), y la ventana se rendía con un «no hay
+  datos». Ahora lo **recalcula en segundo plano** (sin congelar nada) y lo
+  abre; mientras tanto la barra de estado lo dice.
+- **Búsquedas que se perdían por un «409 Conflict».** Si slskd todavía
+  guardaba una búsqueda vieja con ese mismo texto, rechazaba la nueva y la
+  canción se quedaba marcada con error. Ahora, si la vieja ya terminó,
+  Maceta la borra y repite la búsqueda; si sigue viva, se engancha a ella
+  como hasta ahora.
+
+
+
+- **Maceta vigila que slskd siga conectado a Soulseek, y lo arregla
+  sola.** Hasta ahora solo lo miraba al abrir: si el enlace se caía a
+  media mañana, las búsquedas fallaban en silencio hasta que reiniciabas
+  a mano (pasó de verdad: seis horas colgado en «Disconnecting»).
+  - Cada minuto y medio comprueba el enlace.
+  - Si está caído, pide la reconexión; si no basta, **reinicia slskd**.
+  - Lo cuenta en la barra de estado y lo deja en la Auditoría (🔌).
+- **El aviso de «no conecta a Soulseek» ahora dice la verdad.** Antes
+  decía «revisa tu red» aunque la red estuviera perfecta. Ahora enseña el
+  estado real de slskd y, si el problema es que la clave de API no tiene
+  permiso para reconectar, lo dice con el arreglo exacto (añadir
+  «role: administrator» a la clave en `slskd.yml`).
+
+
+
+- **Columnas configurables en TODAS las tablas**, no solo en Biblioteca:
+  Búsquedas, Resultados, Descargas, la pestaña Descargas, la Auditoría y
+  el panel de carpetas. Cada una recuerda las suyas.
+  - **Clic derecho sobre cualquier cabecera** → «☰ Configurar columnas…» o
+    «Ocultar esta columna» directamente.
+  - El botón **☰** está junto a los A−/A+ de cada tabla.
+  - Una sola ventana para todas: arriba eliges de cuál.
+- **Arreglada la fila de filtros apretada.** El botón nuevo se comía al A+
+  cuando la ventana no era muy ancha. Ahora los controles de la derecha se
+  colocan antes que el resto, así que siempre entran; lo que se recorta si
+  falta sitio es el texto «(sin filtro)».
+
+
+
+- **El marcador ✅/❌ sube arriba del todo**, al hueco que queda a la
+  derecha de las pestañas. Ahí se ve de un vistazo sin competir con los
+  filtros, y se queda visible estés en la pestaña que estés.
+- **Las carpetas se ponen rojas en cuanto hay un FAKE y verdes en cuanto
+  no queda ninguno.** Antes el color dependía de por dónde se hubiera
+  repintado el árbol: mientras analizabas, una carpeta con temas
+  pendientes perdía el color y se quedaba negra. Ahora la regla es una
+  sola y se aplica siempre:
+  - **roja** si hay FAKE,
+  - **verde** si no queda ninguno (aunque falten temas por analizar),
+  - **ámbar** solo si no has analizado nada todavía en esa carpeta.
+- **Columnas a tu gusto.** Nuevo botón **☰** (al lado de «Compacto», y
+  también en Preferencias → «Columnas de la Biblioteca…»): elige qué
+  columnas se ven y en qué orden. Doble clic o espacio para
+  mostrar/ocultar, ↑ y ↓ para moverlas; se aplica al momento y se guarda
+  entre sesiones. «Restaurar las de serie» deja todo como venía.
+
+
+
+- **El marcador de salud, arriba del todo y en grande.** Dos placas
+  cuadradas a la derecha de los chips: **✅ 78 %** en verde y **❌ 9 %** en
+  rojo, con el mismo verde y rojo de los veredictos (se cambian desde 🎨
+  Colores). Antes iba de prestado entre los filtros y se leía mal.
+- **Los tests ya no abren ventanas por la pantalla.** «🧪 Pasar los tests»
+  (y la suite en general) corre con las ventanas invisibles: puedes seguir
+  trabajando mientras se pasan.
+
+
+
+- **Ahora se ve por qué hay canciones en «⬇ Descargas».** Cada una dice en
+  la columna Soulseek de dónde viene y por qué sigue ahí:
+  - *«bajada para «X» — sin colocar»*: se bajó para esa canción pero no se
+    sustituyó (la estabas revisando).
+  - *«🚫 descartada para «X»»*: se bajó, no valía, y ya no se volverá a
+    bajar.
+  - *«suelta (búsqueda manual)»*: la pediste tú desde la caja de buscar.
+- **Y se pueden limpiar.** Clic derecho en una descarga: **🗑 Tirar esta
+  descarga a la papelera** o **🧹 Tirar las N descargas descartadas** de
+  golpe. Van a la papelera del sistema, no se borran: se recuperan desde
+  el Finder.
+
+
+
+- **Lo que descartas ya no se vuelve a bajar.** Si una descarga no coincide
+  con tu canción, o sale de mala calidad, Maceta **apunta esa versión** y no
+  la vuelve a elegir — ni en la siguiente búsqueda, ni mañana, ni aunque la
+  comparta otro usuario (se reconoce por nombre + tamaño, no por peer). La
+  lista vive en `~/.maceta-descartes.json` y sobrevive a los reinicios.
+  - Clic derecho en una canción → **🚫 Olvidar los descartes de esta
+    canción** si te pasaste descartando.
+  - Preferencias → Acciones → **Olvidar descartes** para empezar de cero.
+  - Cada descarte queda en la auditoría (🚫 Versión descartada).
+
+
+
+Los cuatro avisos que llegaron hoy desde el Mac de pruebas:
+
+- **Arreglado el susto de «no están las canciones analizadas».** No se
+  habían perdido: al cambiar la **sensibilidad del corte** (de −60 a −85 dB)
+  todo lo medido con el valor anterior deja de encajar y sale como «sin
+  analizar». Ahora Maceta:
+  - **avisa antes** de guardar ese cambio, diciendo cuántas canciones
+    quedarán pendientes de re-analizar;
+  - **lo explica después** con una barra: «tienes 10.922 canciones
+    analizadas con otros ajustes (corte −60 dB)», y un botón **Volver a
+    −60 dB** que las recupera todas al instante. No se borra nada nunca.
+- **Marcador de salud en la esquina.** Arriba a la derecha, siempre a la
+  vista: **✅ 88 % ❌ 9 %** (listas y FAKE sobre el total), en verde, ámbar
+  o rojo según cómo vaya la biblioteca. El globo de ayuda da los números.
+- **Ya se entiende por qué la misma canción sale varias veces en
+  Descargas**: es la escalada tras un FAKE (baja la siguiente mejor
+  versión). Ahora cada intento se marca **«#90 ·2», «#90 ·3»**… y hay un
+  **tope configurable** (4 por defecto) para que no se eternice.
+- **Descargas que se quedan en la cola de un peer: 10 minutos y a por
+  otra.** Si no llega un solo byte en ese tiempo, se cancela y se prueba
+  la siguiente versión. Configurable (0 = esperar para siempre).
+
+
+
+- **Ya se pueden cambiar TODOS los colores, también los del panel de
+  carpetas.** El editor (🎨 Colores) enseñaba 7 de los 25 que existen; ahora
+  salen todos, agrupados por secciones y con scroll:
+  - **Panel de carpetas (izquierda)** — fondo, texto, fila seleccionada y
+    los tres estados: con FAKE, con pendientes, limpia. Antes compartía el
+    estilo con la tabla y no se le podía dar otro fondo ni otra letra.
+  - Tabla de la biblioteca, Actividad Soulseek y resto de la ventana.
+- **Las carpetas con temas sin analizar tienen su propio color** (ámbar por
+  defecto), en vez de quedarse con el color normal: de un vistazo se ve
+  dónde queda trabajo.
+
+
+
+- **Las descargas que slskd rechaza también se auditan.** Si al pedir un
+  tema el servidor contesta con un error (pasa de vez en cuando con algún
+  peer), antes solo quedaba una línea en el log y en el histórico parecía
+  que esa descarga nunca se había intentado. Ahora sale en **Auditoría**
+  como ⛔ Error, con el peer y el motivo.
+
+
+
+- **Aviso cuando hay una versión nueva.** Si te copian (o te bajas) un
+  `maceta.py` más nuevo mientras Maceta está abierta, sale una **barra verde
+  arriba**: «Maceta 0.5.9 está lista (tú tienes la 0.5.8). Reinicia para
+  usarla», con botón **Reiniciar ahora** — guarda todo (carpeta, cola,
+  paneles) y se relanza. No roba el foco ni interrumpe lo que estés
+  haciendo, y se puede cerrar con la ✕. Queda registrado en la auditoría.
+
+
+
+- **«⬇ Descargas» ya no se llena de carpetas.** slskd crea una carpeta por
+  descarga y el árbol salía con 17 ramas de un tema cada una. Ahora cuelgan
+  todas del nodo, planas, y **las de la Wishlist tienen su propio grupo**
+  («🎧 De la Wishlist») para distinguirlas de lo demás.
+- **Mandar a la biblioteca desde la Wishlist.** Botón **📥** en la barra de
+  Wishlist (y en el clic derecho): mueve los temas ya descargados a la
+  carpeta que elijas. Si lo mueves, la Wishlist apunta dónde ha quedado, así
+  que el doble clic sigue abriéndolo. También hay **📥** en la barra de
+  Biblioteca, al lado de la papelera.
+- **Más sitio en Biblioteca.** El selector de carpeta, el re-escaneo y el
+  «volver a toda la biblioteca» van en una sola fila junto a los A−/A+, y la
+  ruta se enseña abreviada (la entera, en el globo de ayuda): dos filas más
+  de árbol de carpetas. Los botones de acción van más juntos y las opciones
+  de abajo ya no se cortan en pantallas estrechas.
+
+
+
+- **Las descargas ya tienen su sitio en Biblioteca.** En el árbol de
+  carpetas aparece una segunda raíz **⬇ Descargas**, debajo de tu
+  biblioteca, con todo lo que hay en `downloads/` (lo que baja la Wishlist
+  y lo que pides suelto). Son filas normales: se analizan (sabrás si lo que
+  has bajado es FAKE), se reproducen, se les ve el espectro y **cuentan en
+  los chips** de arriba.
+  - Lo que está a medio bajar (`.incomplete`) no sale.
+  - No se mezclan con tu música: cuelgan de su propio nodo y no suman en
+    los contadores de tus carpetas.
+  - Clic derecho → **📥 Mandar a la biblioteca…** para colocar un tema
+    donde tú digas (y queda registrado en la auditoría).
+
+
+
+- **Ayuda → 🧪 Pasar los tests…** Maceta puede pasarse a sí misma la batería
+  de pruebas en tu ordenador y enseñarte el resultado test a test, agrupado
+  por fichero, con un resumen y un aviso al acabar. Después de una
+  actualización, sirve para ver de un vistazo si la versión nueva está sana
+  *aquí* y no solo en el ordenador donde se escribió.
+
+## 0.5.4 — 2026-11-27
+
+- **Auditoría: todo lo que Maceta hace con tu música, registrado.** Nueva
+  vista en **Estadísticas → 🧾 Auditoría** con el histórico por días:
+  descargas (y de qué peer vinieron), sustituciones (con el motivo y dónde
+  quedó archivado el original), archivados, conversiones y marcados a mano.
+  Cada línea dice **si lo decidió Maceta sola o lo pediste tú**.
+  - Filtros por periodo, tipo de evento y texto; resumen con totales y la
+    hora del día con más movimiento.
+  - Doble clic en una línea → el detalle completo del evento.
+  - **⬇** exporta a CSV lo que estés viendo.
+  - Clic derecho en una canción → **🧾 Historial de esta canción…**: su vida
+    entera, de la búsqueda a la sustitución.
+  - El registro vive en `~/.maceta-audit.jsonl` y sobrevive a los reinicios.
+
+
+
+- **Botón ❌ en Biblioteca: sacar de «Sustituidas» lo que sigue en rojo.**
+  El ✅ da por buenas las sustituciones que quedaron bien; el nuevo ❌ hace
+  lo contrario con las que siguen siendo FAKE o dieron error: les quita la
+  marca y vuelven a su estado para poder rebuscarlas. Sin selección va a
+  por las rojas; con selección, por lo que marques. No toca ningún fichero.
+
+## 0.5.2 — 2026-11-27
+
+- **El chip y el filtro «Solo pdtes. sustituir» se recuerdan de verdad.**
+  Se restauraban un cuarto de segundo después de abrir, y en ese hueco se
+  guardaba el valor por defecto: si cerrabas rápido, se perdían. Ahora
+  nacen ya con lo que tenías.
+- **Cerrar Maceta guarda todo**, no solo los paneles y las columnas.
+
+## 0.5.1 — 2026-11-27
+
+- **Arreglado: ya no se olvida la carpeta de la biblioteca.** Al arrancar,
+  Maceta guardaba la carpeta «vacía» antes de restaurar la tuya; si la app
+  se cerraba (o abrías una segunda ventana) en ese instante, al reabrir
+  salía la biblioteca en blanco y había que volver a elegir la carpeta.
+  Ahora la carpeta guardada solo se borra si vacías la lista a propósito.
+
+## 0.5.0 — 2026-11-27
+
+- **Los paneles se quedan donde los dejas.** Al arrastrar un divisor en
+  Actividad Soulseek (o en Biblioteca/Mensajes) el tamaño se mantiene al
+  cambiar de pestaña y al reabrir Maceta. Antes, volver a la pestaña
+  recolocaba los paneles como estaban al arrancar y se perdía el ajuste.
+
 ## 0.4.99 — 2026-11-26
 
 - **Ventanas centradas.** Los popups (comparar, opciones, reportar, etc.)

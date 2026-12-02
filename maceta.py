@@ -17,6 +17,8 @@ import csv
 import difflib
 import fnmatch
 import hashlib
+import base64
+import io
 import json
 import logging
 import logging.handlers
@@ -42,13 +44,14 @@ from mutagen import File as MutagenFile
 import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.figure import Figure
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_tkagg import (
     FigureCanvasTkAgg,
     NavigationToolbar2Tk,
 )
 
 
-VERSION = "0.4.99"
+VERSION = "0.9.0"
 DEFAULT_UPDATE_REPO = "x1010x/maceta"
 DEFAULT_UPDATE_BRANCH = "main"
 
@@ -163,16 +166,202 @@ def compute_spectrum(y: np.ndarray, sr: int, n_fft: int = 8192):
     return freqs, psd_db
 
 
+#: Margen sobre el suelo de ruido para dar una frecuencia por "con señal".
+CUTOFF_FLOOR_MARGIN_DB = 25.0
+#: Cuánto más bajo tiene que estar el suelo que los medios para que
+#: podamos hablar de "muro" (y no de una grabación ruidosa sin corte).
+CUTOFF_WALL_MIN_DB = 30.0
+#: Por debajo de esto no se busca muro: ningún encoder corta tan abajo.
+CUTOFF_WALL_SEARCH_HZ = 8000.0
+
+
+def _suavizar(psd_db: np.ndarray, ventana: int = 9) -> np.ndarray:
+    """Media móvil corta que respeta los bordes.
+
+    Sin replicar los extremos, la convolución mete ceros fuera del
+    array y el último bin sube 80 dB de la nada: el corte salía
+    siempre en Nyquist."""
+    if psd_db.size < ventana or ventana < 2:
+        return psd_db
+    pad = ventana // 2
+    extendido = np.pad(psd_db, pad, mode="edge")
+    return np.convolve(extendido, np.ones(ventana) / ventana, mode="valid")
+
+
+def _nivel_medios(freqs: np.ndarray, suave: np.ndarray) -> float:
+    """Nivel típico de los medios-agudos (2–6 kHz): la referencia de
+    «aquí sí hay música»."""
+    banda = suave[(freqs >= 2000) & (freqs <= 6000)]
+    return float(np.median(banda)) if banda.size else float(np.max(suave))
+
+
 def find_cutoff(freqs: np.ndarray, psd_db: np.ndarray,
                 threshold_db: float = None) -> float:
-    """Devuelve la frecuencia más alta cuya energía supera pico + threshold_db."""
+    """Frecuencia donde se acaba la señal: el «muro» del encoder.
+
+    Dos pasos, porque medir el corte con un único umbral relativo al
+    pico estaba mal: el pico son los graves, 60-80 dB por encima de los
+    agudos, así que un rolloff suave cruzaba el umbral a 15 kHz aunque
+    el muro real estuviera clavado en 20 kHz — y la canción acababa
+    marcada FAKE sin serlo (reportado con el espectro delante).
+
+    1. ¿Hay muro? Se compara el nivel de los medios con el suelo de
+       ruido del extremo del espectro. Si el extremo está al mismo
+       nivel que la música (ruido de fondo alto, lossless con contenido
+       hasta Nyquist) no hay muro: se usa el método de siempre.
+    2. ¿Dónde está? En la caída más brusca por encima de 8 kHz. Eso
+       clava el muro con un error de decenas de hercios, mientras que
+       cruzar un umbral se va cientos arriba.
+    """
     if threshold_db is None:
         threshold_db = CUTOFF_THRESHOLD_DB
-    peak = float(np.max(psd_db))
-    mask = psd_db > (peak + threshold_db)
+    if freqs.size < 16 or psd_db.size != freqs.size:
+        return 0.0
+    suave = _suavizar(psd_db)
+    cola = suave[int(len(suave) * 0.97):]        # lo de más arriba del todo
+    suelo = float(np.median(cola)) if cola.size else float(np.min(suave))
+
+    if _nivel_medios(freqs, suave) - suelo >= CUTOFF_WALL_MIN_DB:
+        banda = freqs >= CUTOFF_WALL_SEARCH_HZ
+        corte = 0.0
+        if np.any(banda):
+            idx = np.where(banda)[0]
+            i = int(idx[int(np.argmin(np.gradient(suave)[idx]))])
+            corte = float(freqs[i])
+        # Red de seguridad: si la caída más brusca no deja detrás el
+        # suelo, no era el muro — se usa el cruce del umbral.
+        cruce = suave > (suelo + CUTOFF_FLOOR_MARGIN_DB)
+        tope = (float(freqs[int(np.max(np.where(cruce)))])
+                if np.any(cruce) else 0.0)
+        if corte and tope and abs(tope - corte) <= 2000.0:
+            return corte
+        return tope or corte
+
+    mask = suave > (float(np.max(suave)) + threshold_db)
     if not np.any(mask):
         return 0.0
     return float(freqs[int(np.max(np.where(mask)))])
+
+
+# ---------- Miniaturas de espectro ----------
+#: Curvas de espectro ya calculadas. Dibujar una miniatura solo necesita
+#: la curva (unos KB), no volver a decodificar la canción entera.
+THUMBS_DIR = Path.home() / ".maceta-espectros"
+THUMB_SECONDS = 30.0            # con 30 s de audio se ve el muro de sobra
+THUMB_PUNTOS = 900              # resolución guardada de la curva
+
+
+def thumb_key(path: str) -> str:
+    """Identidad de la curva: ruta + tamaño + fecha. Si el fichero
+    cambia (lo sustituyes), se vuelve a calcular sola."""
+    try:
+        st = os.stat(path)
+        firma = f"{path}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        firma = str(path)
+    return hashlib.md5(firma.encode("utf-8")).hexdigest()
+
+
+def curve_path(path: str) -> Path:
+    return THUMBS_DIR / f"{thumb_key(path)}.npz"
+
+
+def save_spectrum_curve(path: str, freqs, psd_db) -> None:
+    """Guarda la curva ya calculada (diezmada) para poder dibujarla
+    luego sin tocar el audio. Se llama desde el análisis: analizar una
+    canción deja su miniatura lista."""
+    try:
+        if freqs is None or psd_db is None or len(freqs) == 0:
+            return
+        paso = max(1, len(freqs) // THUMB_PUNTOS)
+        THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(curve_path(path),
+                            f=np.asarray(freqs[::paso], dtype=np.float32),
+                            p=np.asarray(psd_db[::paso], dtype=np.float32))
+    except Exception as e:
+        log.debug("guardando curva de %s: %s", path, e)
+
+
+def load_spectrum_curve(path: str):
+    """(freqs, psd_db) guardados, o None."""
+    destino = curve_path(path)
+    if not destino.exists():
+        return None
+    try:
+        with np.load(destino) as datos:
+            return datos["f"], datos["p"]
+    except Exception:
+        try:
+            destino.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def spectrum_curve(path: str):
+    """La curva de esta canción: de la caché si está, y si no se
+    decodifican 30 s del centro y se guarda para la próxima."""
+    guardada = load_spectrum_curve(path)
+    if guardada is not None:
+        return guardada
+    try:
+        dur = librosa.get_duration(path=path)
+    except Exception:
+        dur = 0.0
+    try:
+        offset = max(0.0, (dur - THUMB_SECONDS) / 2) if dur else 0.0
+        y, sr = librosa.load(path, sr=None, mono=True, offset=offset,
+                             duration=THUMB_SECONDS)
+        if y.size == 0:
+            return None
+        freqs, psd_db = compute_spectrum(y, sr)
+    except Exception as e:
+        log.debug("curva de %s: %s", path, e)
+        return None
+    save_spectrum_curve(path, freqs, psd_db)
+    return freqs, psd_db
+
+
+def spectrum_png(freqs, psd_db, cutoff_hz=None,
+                 ancho=300, alto=115) -> bytes:
+    """Dibuja la curva en pequeño y devuelve el PNG en memoria.
+
+    Sin ejes ni números: a este tamaño lo único que importa es la forma
+    y dónde cae el muro."""
+    fig = Figure(figsize=(ancho / 100.0, alto / 100.0), dpi=100)
+    fig.subplots_adjust(left=0.02, right=0.99, top=0.97, bottom=0.08)
+    ax = fig.add_subplot(111)
+    pico = float(np.max(psd_db))
+    ax.plot(np.asarray(freqs) / 1000.0, np.asarray(psd_db) - pico,
+            linewidth=0.7, color="#1f77b4")
+    nyquist = float(freqs[-1]) / 1000.0 if len(freqs) else 22.05
+    ax.set_xlim(0, min(22.05, nyquist))
+    ax.set_ylim(-100, 5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for khz in (16, 19, 20.5):          # referencias 128 / 192 / 320
+        ax.axvline(khz, color="#bbbbbb", linewidth=0.5, linestyle=":")
+    if cutoff_hz:
+        ax.axvline(float(cutoff_hz) / 1000.0, color="#d0211a", linewidth=1.3)
+    for lado in ("top", "right", "left", "bottom"):
+        ax.spines[lado].set_visible(False)
+    buf = io.BytesIO()
+    FigureCanvasAgg(fig).print_png(buf)
+    return buf.getvalue()
+
+
+def cutoff_histogram(cortes, paso: int = 250, desde: int = 10000,
+                     hasta: int = 22250) -> tuple:
+    """(centros, cuántas) de los cortes, en tramos de `paso` Hz.
+
+    Es lo que permite elegir el umbral de FAKE mirando dónde cae tu
+    música de verdad, en vez de a ojo."""
+    bordes = np.arange(desde, hasta + paso, paso)
+    datos = np.asarray([c for c in cortes if c], dtype=float)
+    datos = np.clip(datos, desde, hasta - 1) if datos.size else datos
+    cuentas, _ = np.histogram(datos, bins=bordes)
+    centros = bordes[:-1] + paso / 2
+    return centros, cuentas
 
 
 def judge(bitrate_kbps, cutoff_hz, codec):
@@ -276,6 +465,9 @@ def analyze_row(row: dict, max_seconds: float = None) -> dict:
         cutoff = find_cutoff(freqs, psd_db)
         row["cutoff_hz"] = int(round(cutoff))
         row["freqs"], row["psd_db"], row["sr_used"] = freqs, psd_db, sr
+        # Analizar ya cuesta decodificar: aprovechamos para dejar la
+        # curva guardada y que la galería de espectros sea instantánea.
+        save_spectrum_curve(path, freqs, psd_db)
         verdict, detail = judge(row["bitrate_kbps"], cutoff, row["codec"])
         row["verdict"] = verdict
         row["detail"] = detail
@@ -453,6 +645,9 @@ USER_STATE_DEFAULTS = {
     "show_all_downloads":         False,  # incluir búsquedas sin descarga
     "font_sizes":                 {},     # {tabla: tamaño de letra}
     "compact_cols":               True,   # Formato+Bitrate+SR en una celda
+    "gal_columnas":               3,      # espectros por fila en la galería
+    # Columnas de Biblioteca que se ven y en qué orden ([] = las de serie)
+    "column_order":               {},    # {tabla: [columnas en orden]}
     "tree_row_factor":            1.5,    # espacio entre filas (×tamaño letra)
     "font_family":                "",     # "" = la del sistema
     "ui_font_size":               0,      # 0 = la del sistema
@@ -482,6 +677,11 @@ USER_STATE_DEFAULTS = {
     # Si una descarga sigue siendo FAKE/mala, bajar sola la siguiente
     # mejor versión de la misma búsqueda (subiendo por tamaño/calidad).
     "auto_escalate_fake":         True,
+    # Cuántas versiones probar como mucho cuando la descarga sale FAKE.
+    "max_escalations":            4,
+    # Minutos que una descarga puede estar en cola sin avanzar antes de
+    # darla por perdida y pasar a la siguiente (0 = esperar siempre).
+    "stall_minutes":              10,
 }
 
 QUERY_MODES = [
@@ -792,6 +992,72 @@ def plan_clean_archive() -> dict:
             "ts": ts, "ocupado": ocupado, "raiz": str(raiz)}
 
 
+def plan_purge_archive() -> dict:
+    """Qué hay acumulado en archivo/ y qué se puede tirar sin pensar.
+
+    `archivo/` solo crece: cada sustitución deja ahí el original. Esto
+    lo clasifica para poder vaciarlo con criterio.
+
+    - `redundantes`: copias con sello de tiempo y originales cuya
+      canción ya está en la biblioteca → no aportan nada.
+    - `malas`: por debajo de 320 / sin ser lossless.
+    - `buenas`: lo que «🧹 Limpiar archivo» devolvería a la biblioteca;
+      tirarlas sí pierde algo.
+    """
+    vacio = {"redundantes": [], "malas": [], "buenas": [],
+             "bytes": {"redundantes": 0, "malas": 0, "buenas": 0},
+             "total": 0, "total_bytes": 0}
+    if not ARCHIVE_DIR.exists():
+        return vacio
+    archivados = [p for p in ARCHIVE_DIR.rglob("*")
+                  if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS]
+    if not archivados:
+        return vacio
+
+    destinos = [Path("/" + str(p.relative_to(ARCHIVE_DIR)))
+                for p in archivados]
+    raiz = Path(os.path.commonpath([str(d) for d in destinos]))
+    presentes = set()
+    for p in raiz.rglob("*"):
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTS:
+            presentes.add(_norm_stem(p.name))
+
+    plan = {"redundantes": [], "malas": [], "buenas": [],
+            "bytes": {"redundantes": 0, "malas": 0, "buenas": 0}}
+    for p in archivados:
+        if _TS_RE.search(p.name) or _norm_stem(p.name) in presentes:
+            grupo = "redundantes"
+        elif not _good_quality(str(p)):
+            grupo = "malas"
+        else:
+            grupo = "buenas"
+        plan[grupo].append(p)
+        try:
+            plan["bytes"][grupo] += p.stat().st_size
+        except OSError:
+            pass
+    plan["total"] = len(archivados)
+    plan["total_bytes"] = sum(plan["bytes"].values())
+    return plan
+
+
+def purge_archive(ficheros) -> tuple:
+    """Manda a la papelera los ficheros dados. (cuántos, cuántos bytes).
+
+    A la papelera, nunca `os.remove`: el espacio se recupera al vaciarla
+    y hasta entonces todo se puede deshacer desde el Finder."""
+    n, liberado = 0, 0
+    for p in ficheros:
+        try:
+            tam = p.stat().st_size
+        except OSError:
+            tam = 0
+        if to_trash(p):
+            n += 1
+            liberado += tam
+    return n, liberado
+
+
 def run_clean_archive(plan: dict) -> int:
     """Mueve de verdad las del plan. Devuelve cuántas restauró."""
     n = 0
@@ -806,7 +1072,8 @@ def run_clean_archive(plan: dict) -> int:
 
 
 def substitute_file(original_path: str, downloaded_path: str,
-                    keep_name: bool = False) -> Path:
+                    keep_name: bool = False, motivo: str = "",
+                    modo: str = "auto") -> Path:
     """Mueve el original a archivo/ y coloca el descargado en su sitio.
 
     - keep_name=False (por defecto): usa el mismo nombre del original con la
@@ -836,6 +1103,9 @@ def substitute_file(original_path: str, downloaded_path: str,
     if target.exists() and str(target) != str(dl):
         target = target.with_name(target.stem + ".new" + target.suffix)
     shutil.move(str(dl), str(target))
+    audit("sustitucion", cancion=original_path, modo=modo,
+          detalle=motivo or "sustitución",
+          nueva=str(target), archivada=str(arch))
     return target
 
 
@@ -877,6 +1147,140 @@ def audio_hash(path: str) -> str:
         _hash_cache.clear()
     _hash_cache[clave] = digest
     return digest
+
+
+# ---------- Auditoría ----------
+# Registro append-only de TODO lo que Maceta le hace a tu música: qué se
+# descargó y de quién, qué se sustituyó por qué, qué se archivó y si lo
+# decidió el programa o tú. Una línea JSON por evento para poder leerlo
+# con cualquier cosa (y para que un fichero a medio escribir no se lleve
+# por delante el histórico, como pasaría con un JSON único).
+AUDIT_PATH = Path.home() / ".maceta-audit.jsonl"
+AUDIT_MAX_BYTES = 20_000_000      # al pasarse, se rota a .1 (se guarda uno)
+_audit_lock = threading.Lock()
+
+#: evento -> (emoji, etiqueta para la UI)
+AUDIT_EVENTS = {
+    "arranque":    ("🟢", "Arranque"),
+    "cierre":      ("⚫", "Cierre"),
+    "busqueda":    ("🔎", "Búsqueda"),
+    "descarga":    ("⬇", "Descarga"),
+    "sustitucion": ("🔁", "Sustitución"),
+    "borrado":     ("🗑", "Archivado"),
+    "conversion":  ("🎛", "Conversión"),
+    "fake":        ("❌", "FAKE detectada"),
+    "verificada":  ("✅", "Dada por buena"),
+    "desmarcada":  ("↩", "Fuera de Sustituidas"),
+    "movida":      ("📥", "Movida a la biblioteca"),
+    "update":      ("⬆", "Actualización"),
+    "ajustes":     ("⚙", "Ajustes de análisis"),
+    "slskd":       ("🔌", "Conexión slskd"),
+    "descartada":  ("🚫", "Versión descartada"),
+    "error":       ("⛔", "Error"),
+}
+
+#: modo -> cómo contarlo al usuario
+AUDIT_MODES = {"auto": "automático", "manual": "a mano"}
+
+
+def audit(evento: str, cancion=None, modo: str = "auto", peer: str = "",
+          detalle: str = "", **extra) -> None:
+    """Apunta un evento en el registro de auditoría.
+
+    Nunca lanza: perder una línea de log no puede tumbar una descarga.
+    `modo` distingue lo que decidió Maceta sola ("auto") de lo que
+    pediste tú ("manual"), que es media pregunta de cualquier auditoría.
+    """
+    reg = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "ev": evento,
+        "modo": modo,
+        "v": VERSION,
+    }
+    if cancion:
+        reg["cancion"] = str(cancion)
+        reg["nombre"] = Path(str(cancion)).name
+    if peer:
+        reg["peer"] = peer
+    if detalle:
+        reg["detalle"] = str(detalle)[:400]
+    for k, v in extra.items():
+        if v is not None:
+            reg[k] = v
+    try:
+        linea = json.dumps(reg, ensure_ascii=False)
+        with _audit_lock:
+            try:
+                if AUDIT_PATH.exists() and \
+                        AUDIT_PATH.stat().st_size > AUDIT_MAX_BYTES:
+                    AUDIT_PATH.replace(AUDIT_PATH.with_suffix(".jsonl.1"))
+            except OSError:
+                pass
+            with open(AUDIT_PATH, "a", encoding="utf-8") as fh:
+                fh.write(linea + "\n")
+    except Exception as e:          # noqa: BLE001 — auditar nunca rompe nada
+        log.debug("no se pudo auditar %s: %s", evento, e)
+
+
+def read_audit(limite: int = 20000, eventos=None, cancion: str = "",
+               desde: str = "", texto: str = "") -> list:
+    """Eventos del registro, del más nuevo al más viejo.
+
+    `desde` es una fecha "YYYY-MM-DD" (incluida). `cancion` filtra por
+    ruta exacta y `texto` por subcadena en nombre, peer o detalle.
+    """
+    try:
+        with open(AUDIT_PATH, encoding="utf-8") as fh:
+            lineas = fh.readlines()
+    except OSError:
+        return []
+    fuera = []
+    texto = (texto or "").lower()
+    for linea in reversed(lineas):
+        if len(fuera) >= limite:
+            break
+        linea = linea.strip()
+        if not linea:
+            continue
+        try:
+            reg = json.loads(linea)
+        except ValueError:
+            continue
+        if eventos and reg.get("ev") not in eventos:
+            continue
+        if cancion and reg.get("cancion") != cancion:
+            continue
+        if desde and (reg.get("ts") or "")[:10] < desde:
+            continue
+        if texto and texto not in " ".join(
+                str(reg.get(k, "")) for k in
+                ("nombre", "peer", "detalle", "cancion", "ev")).lower():
+            continue
+        fuera.append(reg)
+    return fuera
+
+
+def audit_stats(regs: list) -> dict:
+    """Resumen de una lista de eventos: cuántos de cada cosa, por día,
+    por hora del día, por peer y cuántos salieron de una decisión
+    automática frente a las que pediste tú."""
+    por_evento, por_dia, por_hora, por_peer, por_modo = {}, {}, {}, {}, {}
+    for reg in regs:
+        ts = reg.get("ts") or ""
+        por_evento[reg.get("ev", "?")] = por_evento.get(reg.get("ev", "?"), 0) + 1
+        por_dia[ts[:10]] = por_dia.get(ts[:10], 0) + 1
+        por_hora[ts[11:13]] = por_hora.get(ts[11:13], 0) + 1
+        por_modo[reg.get("modo", "?")] = por_modo.get(reg.get("modo", "?"), 0) + 1
+        if reg.get("peer"):
+            por_peer[reg["peer"]] = por_peer.get(reg["peer"], 0) + 1
+    return {"total": len(regs), "por_evento": por_evento, "por_dia": por_dia,
+            "por_hora": por_hora, "por_peer": por_peer, "por_modo": por_modo}
+
+
+def audit_label(reg: dict) -> str:
+    """«⬇ Descarga» a partir de un registro."""
+    emoji, etiqueta = AUDIT_EVENTS.get(reg.get("ev", ""), ("•", reg.get("ev", "?")))
+    return f"{emoji} {etiqueta}"
 
 
 INDEX_PATH = Path.home() / ".maceta_index.json"
@@ -969,6 +1373,33 @@ def _file_fingerprint(path: str) -> tuple:
 def _params_ok(e: dict) -> bool:
     return (e.get("cut_db") == CUTOFF_THRESHOLD_DB
             and e.get("secs") == ANALYSIS_MAX_SECONDS)
+
+
+def index_params_census() -> dict:
+    """{(cut_db, secs): cuántas canciones} de todo el índice.
+
+    Cambiar el umbral de corte o los segundos de análisis invalida lo ya
+    medido con otros valores: esto es lo que permite avisar ANTES («vas a
+    invalidar 11.000 análisis») y explicar DESPUÉS por qué la biblioteca
+    aparece sin analizar."""
+    censo = {}
+    for entrada in load_index().values():
+        if not isinstance(entrada, dict) or "cut_db" not in entrada:
+            continue
+        clave = (entrada.get("cut_db"), entrada.get("secs"))
+        censo[clave] = censo.get(clave, 0) + 1
+    return censo
+
+
+def index_analisis_de_otros_ajustes() -> tuple:
+    """(cuántas, (cut_db, secs)) del grupo más grande que NO vale con los
+    ajustes actuales, o (0, None) si no hay nada que recuperar."""
+    ajenos = [(n, k) for k, n in index_params_census().items()
+              if k != (CUTOFF_THRESHOLD_DB, ANALYSIS_MAX_SECONDS)]
+    if not ajenos:
+        return 0, None
+    n, clave = max(ajenos)
+    return n, clave
 
 
 def index_get(path: str) -> dict:
@@ -1099,6 +1530,20 @@ def index_mark_ready(path: str) -> None:
         e["path"] = str(path)
         _paths_map()[str(path)] = digest
         _index_dirty = True
+
+
+def index_unmark_substituted(path: str) -> bool:
+    """Le quita la marca de «sustituida»: la canción vuelve a su sitio
+    según el veredicto (una descarga que sigue siendo FAKE vuelve a
+    FAKE, lista para rebuscarla). Devuelve si había algo que quitar."""
+    global _index_dirty
+    digest, e = index_entry(path)
+    if not digest or not e or "sub" not in e:
+        return False
+    with _index_lock:
+        e.pop("sub", None)
+        _index_dirty = True
+    return True
 
 
 def index_ready(path: str) -> bool:
@@ -1485,18 +1930,51 @@ def _slskd_logged_in(url: str, key: str) -> bool:
     return bool(status and status.get("server", {}).get("isLoggedIn"))
 
 
-def _slskd_reconnect(url: str, key: str) -> None:
+def _slskd_server_state(url: str, key: str) -> str:
+    """Estado del enlace con el servidor de Soulseek: Connected,
+    Disconnecting, Disconnected…"""
+    estado = (_slskd_status(url, key) or {}).get("server") or {}
+    return str(estado.get("state") or "desconocido")
+
+
+def _slskd_reconnect(url: str, key: str) -> str:
     """PUT /api/v0/server — el mismo botón 'Reconnect' de la web UI de
     slskd. slskd no reintenta solo si el servidor de Soulseek se cae
-    (visto en vivo: se quedó 'Disconnected' hasta reiniciar el proceso
-    a mano), así que lo disparamos nosotros al arrancar Maceta."""
+    (visto en vivo: se quedó 'Disconnecting' seis horas), así que lo
+    disparamos nosotros.
+
+    Devuelve "" si la petición pasó, o el motivo por el que no."""
     try:
-        requests.put(
+        r = requests.put(
             url.rstrip("/") + "/api/v0/server",
             headers={"X-API-Key": key}, timeout=5.0,
         )
-    except Exception:
-        pass
+        if r.status_code == 403:
+            return ("la clave de API de slskd no tiene permiso para "
+                    "reconectar: añade «role: administrator» a tu clave "
+                    "en slskd.yml")
+        if r.status_code >= 400:
+            return f"slskd contestó HTTP {r.status_code}"
+        return ""
+    except Exception as e:
+        return f"no se pudo pedir la reconexión: {e}"
+
+
+def restart_slskd(binario: str) -> bool:
+    """Mata slskd y lo vuelve a lanzar.
+
+    Es el único remedio cuando se queda pegado en «Disconnecting»: ni
+    reintenta solo ni acepta el reconnect. Como a slskd lo arranca
+    Maceta, reiniciarlo es tan seguro como cerrar y abrir."""
+    if not binario or not Path(binario).exists():
+        return False
+    try:
+        subprocess.run(["pkill", "-f", binario], check=False, timeout=10)
+    except Exception as e:
+        log.warning("no se pudo matar slskd: %s", e)
+    time.sleep(2)
+    return _spawn_detached([binario], cwd=str(Path(binario).parent),
+                           log_path=SLSKD_LOG)
 
 
 def _wait_for(check, timeout: float) -> bool:
@@ -1565,13 +2043,26 @@ def maybe_launch_helpers() -> tuple:
             if _slskd_logged_in(url, key):
                 msgs.append("slskd ya estaba en marcha")
             else:
-                _slskd_reconnect(url, key)
+                motivo = _slskd_reconnect(url, key)
                 if _wait_for(lambda: _slskd_logged_in(url, key),
                              SLSKD_RECONNECT_TIMEOUT_S):
-                    msgs.append("slskd estaba desconectado de Soulseek — reconectado")
+                    msgs.append("slskd estaba desconectado de Soulseek — "
+                                "reconectado")
+                elif (restart_slskd(slskd_bin)
+                      and _wait_for(lambda: _slskd_alive(url, key),
+                                    SLSKD_STARTUP_TIMEOUT_S)
+                      and _wait_for(lambda: _slskd_logged_in(url, key),
+                                    SLSKD_RECONNECT_TIMEOUT_S)):
+                    msgs.append("slskd estaba colgado sin conexión — "
+                                "reiniciado y conectado")
                 else:
-                    msgs.append("slskd corriendo pero no conecta a Soulseek "
-                               "(revisa tu red)")
+                    estado = _slskd_server_state(url, key)
+                    msgs.append(
+                        f"slskd corriendo pero sin conectar a Soulseek "
+                        f"(estado: {estado})."
+                        + (f"\n\n{motivo}" if motivo else "")
+                        + "\n\nSi se repite, mira si Soulseek te acepta "
+                          "el usuario y la contraseña de slskd.yml.")
                     failed = True
         elif _spawn_detached([slskd_bin], cwd=str(Path(slskd_bin).parent),
                              log_path=SLSKD_LOG):
@@ -1683,15 +2174,42 @@ class SlskdClient:
         except requests.HTTPError as e:
             if getattr(e.response, "status_code", None) != 409:
                 raise
-            # slskd devuelve 409 si ya hay una búsqueda viva con el mismo
-            # texto. En vez de fallar, nos enganchamos a esa: pasa cuando
-            # dos canciones generan la misma query o con el rebusque auto.
+            # slskd devuelve 409 si ya tiene una búsqueda con ese mismo
+            # texto. Si sigue viva nos enganchamos a ella; si ya terminó
+            # (y slskd la guarda hasta que alguien la borre) la quitamos y
+            # repetimos, que es lo que querías: buscar otra vez.
             existing = self.find_active_search(query)
             if existing:
                 log.info("409 en '%s': reutilizo la búsqueda %s",
                          query, existing.get("id"))
                 return existing
+            vieja = self.find_search(query)
+            if vieja:
+                log.info("409 en '%s': borro la búsqueda vieja %s y repito",
+                         query, vieja.get("id"))
+                try:
+                    self.stop_search(vieja["id"])
+                except Exception as e2:
+                    log.warning("no se pudo borrar la vieja: %s", e2)
+                else:
+                    return self._request("POST", "/api/v0/searches",
+                                         json=payload).json()
             raise
+
+    def find_search(self, query: str) -> dict:
+        """Cualquier búsqueda con ese texto, viva o terminada, o {}.
+
+        slskd guarda las completadas hasta que se borran, y mientras
+        estén ahí rechaza una nueva con el mismo texto."""
+        want = (query or "").strip().lower()
+        try:
+            searches = self.list_searches()
+        except Exception:
+            return {}
+        for s in searches or []:
+            if (s.get("searchText") or "").strip().lower() == want:
+                return s
+        return {}
 
     def find_active_search(self, query: str) -> dict:
         """Búsqueda sin terminar con ese mismo texto, o {}."""
@@ -2319,7 +2837,7 @@ def _is_available_peer(resp: dict) -> bool:
 
 def choose_best(responses: list, query: str,
                 min_bitrate: int = GOOD_MP3_MIN_BR,
-                filters: dict = None):
+                filters: dict = None, excluir: set = None):
     """Elige el mejor resultado.
 
     Regla dura: **primero se buscan peers disponibles** (slot libre o
@@ -2336,17 +2854,101 @@ def choose_best(responses: list, query: str,
     cuánto pesara. Antes el tamaño mandaba y se bajaban directos de 52 MB
     en vez del tema de estudio de 46 MB que sí se llamaba igual.
     """
-    ranked = ranked_candidates(responses, query, min_bitrate, filters)
+    ranked = ranked_candidates(responses, query, min_bitrate, filters,
+                               excluir)
     return ranked[0] if ranked else None
+
+
+REJECTS_PATH = Path.home() / ".maceta-descartes.json"
+_rejects_cache = None
+_rejects_lock = threading.Lock()
+MAX_REJECTS_POR_CANCION = 60     # no crecer sin fin por una canción maldita
+
+
+def candidate_sig(f: dict) -> str:
+    """Firma de una candidata, independiente del peer que la sirva.
+
+    Nombre del fichero + tamaño redondeado a 64 KB: el mismo fichero
+    compartido por diez usuarios es el mismo descarte."""
+    nombre = (f.get("filename") or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return f"{nombre.lower()}|{(f.get('size') or 0) // (64 * 1024)}"
+
+
+def load_rejects() -> dict:
+    """{clave de canción: [firmas descartadas]}."""
+    global _rejects_cache
+    if _rejects_cache is None:
+        try:
+            _rejects_cache = json.loads(
+                REJECTS_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _rejects_cache = {}
+    return _rejects_cache
+
+
+def save_rejects() -> None:
+    try:
+        tmp = REJECTS_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(_rejects_cache or {}, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(REJECTS_PATH)
+    except OSError as e:
+        log.warning("no se pudieron guardar los descartes: %s", e)
+
+
+def reject_key(cancion: str) -> str:
+    """Clave estable de una canción: su nombre sin extensión, en
+    minúsculas. Sobrevive a que el fichero cambie de sitio o de formato
+    al sustituirlo."""
+    return Path(str(cancion or "")).stem.lower()
+
+
+def reject_candidate(cancion: str, f: dict, motivo: str = "") -> None:
+    """Apunta que esta versión no vale para esta canción.
+
+    Sin esto, la siguiente búsqueda vuelve a elegir exactamente el mismo
+    fichero que acabas de rechazar — y vuelta a bajarlo."""
+    clave = reject_key(cancion)
+    if not clave:
+        return
+    firma = candidate_sig(f)
+    with _rejects_lock:
+        datos = load_rejects()
+        lista = datos.setdefault(clave, [])
+        if firma in lista:
+            return
+        lista.append(firma)
+        del lista[:-MAX_REJECTS_POR_CANCION]
+        save_rejects()
+    log.info("descartada para «%s»: %s (%s)", clave, firma, motivo)
+
+
+def rejects_for(cancion: str) -> set:
+    return set(load_rejects().get(reject_key(cancion), []))
+
+
+def forget_rejects(cancion: str = "") -> int:
+    """Olvida los descartes de una canción (o todos). Devuelve cuántos."""
+    global _rejects_cache
+    with _rejects_lock:
+        datos = load_rejects()
+        if cancion:
+            n = len(datos.pop(reject_key(cancion), []))
+        else:
+            n = sum(len(v) for v in datos.values())
+            _rejects_cache = {}
+        save_rejects()
+    return n
 
 
 def ranked_candidates(responses: list, query: str,
                       min_bitrate: int = GOOD_MP3_MIN_BR,
-                      filters: dict = None) -> list:
+                      filters: dict = None, excluir: set = None) -> list:
     """Todos los (resp, f) aceptables, ordenados mejor-primero con la misma
     regla que choose_best. Los peers disponibles van antes que los que
     tienen cola. Lo usa la escalada: si la mejor versión sale FAKE, se baja
     la siguiente de la lista."""
+    excluir = excluir or set()
     available, waiting = [], []
     for resp in responses:
         if peer_rejection_reason(resp, filters):
@@ -2354,6 +2956,8 @@ def ranked_candidates(responses: list, query: str,
         for f in resp.get("files", []) or []:
             if not is_acceptable(f, min_bitrate=min_bitrate, filters=filters):
                 continue
+            if candidate_sig(f) in excluir:
+                continue      # ya la bajaste y no valía
             (available if _is_available_peer(resp) else waiting).append(
                 (resp, f))
 
@@ -2372,6 +2976,21 @@ def ranked_candidates(responses: list, query: str,
 # Cada row de biblioteca cae en uno de estos "buckets" según su análisis y
 # el estado de sus operaciones de Soulseek. Los chips arriba de la tabla
 # usan esta agrupación.
+
+#: id de columna -> nombre que ve el usuario (orden por defecto)
+BIBLIO_COLUMNS = [
+    ("tec",     "Audio (compacto)"),
+    ("codec",   "Formato"),
+    ("bitrate", "Bitrate"),
+    ("sr",      "Frecuencia (SR)"),
+    ("dur",     "Duración"),
+    ("bpm",     "BPM"),
+    ("cutoff",  "Corte espectral"),
+    ("verdict", "Calidad"),
+    ("detail",  "Detalle"),
+    ("slsk",    "Soulseek"),
+]
+
 
 BUCKETS = ("todas", "a_revisar", "fakes", "errores", "en_proceso",
            "listas", "sustituidas", "sin_analizar")
@@ -2788,8 +3407,13 @@ COLOR_SPEC = [
     ("act_done",       "Soulseek — ya descargada",          "#1a7f37"),
     ("act_related_bg", "Soulseek — relacionada (fondo)",    "#2d3b1f"),
     # --- Panel de carpetas (Biblioteca, izquierda) ---
+    ("folder_bg",      "Carpetas — fondo",                  "#ffffff"),
+    ("folder_fg",      "Carpetas — texto",                  "#000000"),
     ("folder_hasfake", "Carpetas — con FAKE",               "#d04a3f"),
+    ("folder_pend",    "Carpetas — con pendientes",         "#c9890a"),
     ("folder_clean",   "Carpetas — limpia (sin FAKE)",      "#1a7f37"),
+    ("folder_sel_bg",  "Carpetas — fila seleccionada",      "#3874d4"),
+    ("folder_sel_fg",  "Carpetas — texto seleccionado",     "#ffffff"),
 ]
 
 
@@ -3985,9 +4609,14 @@ class MacetaApp(tk.Tk):
         self.auto_substitute_var = tk.BooleanVar(value=us["auto_substitute"])
         self.auto_escalate_var = tk.BooleanVar(
             value=us.get("auto_escalate_fake", True))
+        self.max_escalations_var = tk.IntVar(value=us["max_escalations"])
+        self.stall_minutes_var = tk.IntVar(value=us["stall_minutes"])
         # iid -> {cands, tried, query, min_br, n}: plan para subir a la
         # siguiente mejor versión si la descargada sigue FAKE.
         self._escalation: dict[str, dict] = {}
+        self._dl_try: dict = {}     # (usuario, fichero) -> nº de intento
+        # (usuario, fichero, id) -> (cuándo la vimos así, % que llevaba)
+        self._dl_stall: dict = {}
         self.wishlist = load_wishlist()
         for _it in self.wishlist:   # estados en vuelo no sobreviven reinicio
             if _it.get("status") in ("buscando", "en cola", "descargando",
@@ -4053,6 +4682,7 @@ class MacetaApp(tk.Tk):
         self._player = AudioPlayer(self._find_ffmpeg())
         self.now_playing_var = tk.StringVar(value="—")
         self.colors = load_colors()
+        self._column_trees: dict = {}   # clave -> getter del Treeview
         self._themed_widgets: dict = {}  # role -> widget o [widgets]
         self._set_window_icon()
         self._build_ui()
@@ -4060,6 +4690,7 @@ class MacetaApp(tk.Tk):
         self._wire_state_persistence()
         self._col_save_job = None
         self._restore_column_widths()
+        self._restore_columns()
         self._layout_job = None
         self._snapshot_ui_fonts()
         self._apply_ui_font()
@@ -4074,6 +4705,8 @@ class MacetaApp(tk.Tk):
         self._start_activity_poller()
         self.after(2500, self._restore_queue)   # reanudar cola aunque no se escanee
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        audit("arranque", detalle=f"Maceta {VERSION}")
+        self._start_version_watch()
 
     def _set_window_icon(self):
         """Logo como icono de ventana. Si no está el png al lado del
@@ -4121,8 +4754,16 @@ class MacetaApp(tk.Tk):
             statusbar, textvariable=self.status, anchor=tk.W
         )
         self._status_label.pack(side=tk.LEFT, padx=10, fill=tk.X, expand=True)
-        self.disk_label = ttk.Label(statusbar, anchor=tk.E)
+        # Los GB libres son un botón: desde ahí se libera espacio.
+        self.disk_label = ttk.Label(statusbar, anchor=tk.E,
+                                    cursor="pointinghand")
         self.disk_label.pack(side=tk.RIGHT, padx=(6, 0))
+        self.disk_label.bind("<Button-1>",
+                             lambda _e: self.on_purge_archive())
+        self.disk_label._tip = Tooltip(
+            self.disk_label,
+            "Espacio libre en el disco de tu música.\n"
+            "Clic para vaciar archivo/ y recuperar sitio.")
         self._update_disk_space()
 
         # Notebook con Biblioteca + Actividad
@@ -4150,10 +4791,17 @@ class MacetaApp(tk.Tk):
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self._build_menubar()
         self._bind_shortcuts()
-        self._bind_context_menu(self.tree, self._build_biblio_context)
-        self._bind_context_menu(self.search_tree, self._build_search_context)
-        self._bind_context_menu(self.dl_tree, self._build_dl_context)
-        self._bind_context_menu(self.results_tree, self._build_results_context)
+        self._con_menu_de_filas = {"biblio", "searches", "activity_dl",
+                                   "results"}
+        self._bind_context_menu(self.tree, self._build_biblio_context,
+                                clave="biblio")
+        self._bind_context_menu(self.search_tree, self._build_search_context,
+                                clave="searches")
+        self._bind_context_menu(self.dl_tree, self._build_dl_context,
+                                clave="activity_dl")
+        self._bind_context_menu(self.results_tree,
+                                self._build_results_context, clave="results")
+        self._bind_column_menus()
 
     # ---------- Pestaña de mensajes ----------
 
@@ -4433,6 +5081,8 @@ class MacetaApp(tk.Tk):
         mb.add_cascade(label="Biblioteca", menu=m_bib)
         m_bib.add_command(label="🔗 Sustituir con descarga…",
                           command=self.on_manual_substitute)
+        m_bib.add_command(label="🗑 Vaciar archivo/ (liberar espacio)…",
+                          command=self.on_purge_archive)
         m_bib.add_command(label="Borrar (a archivo/)",
                           accelerator="⌫", command=self.on_delete_selected)
         m_bib.add_separator()
@@ -4457,6 +5107,8 @@ class MacetaApp(tk.Tk):
                                variable=self.force_320_var,
                                command=self._update_pref_indicator)
         m_pref.add_separator()
+        m_pref.add_command(label="☰ Columnas de la Biblioteca…",
+                           command=self.on_configure_columns)
         m_pref.add_command(label="⚙ Opciones…", accelerator="⌘,",
                            command=self.on_options)
         m_pref.add_command(label="🎨 Colores…", command=self.on_colors_config)
@@ -4477,6 +5129,8 @@ class MacetaApp(tk.Tk):
                            command=self.on_show_changelog)
         m_help.add_command(label="📋 Abrir log…",
                            command=self.on_open_log)
+        m_help.add_command(label="🧪 Pasar los tests…",
+                           command=self.on_run_tests)
         m_help.add_command(label="Acerca de Maceta…", command=self._on_about)
 
     def _bind_shortcuts(self):
@@ -4497,10 +5151,46 @@ class MacetaApp(tk.Tk):
         self.tree.bind("<BackSpace>",
                        lambda _e: (self.on_delete_selected(), "break"))
 
-    def _bind_context_menu(self, tree, builder):
+    def _menu_de_columnas(self, tree, clave, event) -> tk.Menu:
+        """Menú de la cabecera: configurar u ocultar esa columna.
+
+        Click derecho encima de cualquier cabecera, en cualquier tabla."""
+        col = None
+        try:
+            ident = tree.identify_column(event.x)
+            idx = int(ident.lstrip("#")) - 1
+            mostradas = tree.cget("displaycolumns")
+            if mostradas in ("#all", ("#all",)):
+                mostradas = list(tree.cget("columns"))
+            mostradas = list(mostradas)
+            if 0 <= idx < len(mostradas):
+                col = mostradas[idx]
+        except (tk.TclError, ValueError):
+            pass
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="☰ Configurar columnas…",
+                      command=lambda: self.on_configure_columns(clave))
+        if col is not None and len(mostradas) > 1:
+            nombre = tree.heading(col, "text") or col
+            m.add_command(
+                label=f"Ocultar «{nombre}»",
+                command=lambda c=col: self.aplicar_columnas(
+                    clave, [x for x in mostradas if x != c]))
+        return m
+
+    def _bind_context_menu(self, tree, builder, clave=None):
         """Bindea click derecho (y two-finger-tap trackpad) para popupear
-        un menú construido por `builder(iid) -> tk.Menu`."""
+        un menú construido por `builder(iid) -> tk.Menu`.
+
+        Sobre una cabecera sale el menú de columnas en su lugar."""
         def _popup(event):
+            if clave and self._es_cabecera(tree, event):
+                menu = self._menu_de_columnas(tree, clave, event)
+                try:
+                    menu.tk_popup(event.x_root, event.y_root)
+                finally:
+                    menu.grab_release()
+                return "break"
             iid = tree.identify_row(event.y)
             if iid and iid not in tree.selection():
                 tree.selection_set(iid)
@@ -4514,6 +5204,35 @@ class MacetaApp(tk.Tk):
         # Botón derecho ratón + control-click en macOS + trackpad
         for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             tree.bind(seq, _popup)
+
+    @staticmethod
+    def _es_cabecera(tree, event) -> bool:
+        try:
+            return tree.identify_region(event.x, event.y) in ("heading",
+                                                              "separator")
+        except tk.TclError:
+            return False
+
+    def _bind_column_menus(self):
+        """Toda tabla configurable responde al click derecho en su
+        cabecera, tenga o no menú propio de filas."""
+        for clave in self.TABLAS:
+            tree = self.tabla_de(clave)
+            if tree is None:
+                continue
+            if clave in self._con_menu_de_filas:
+                continue      # ya lo gestiona su _bind_context_menu
+            def _popup(event, t=tree, k=clave):
+                if not self._es_cabecera(t, event):
+                    return
+                menu = self._menu_de_columnas(t, k, event)
+                try:
+                    menu.tk_popup(event.x_root, event.y_root)
+                finally:
+                    menu.grab_release()
+                return "break"
+            for seq in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+                tree.bind(seq, _popup, add="+")
 
     def _build_biblio_context(self, iid):
         row = self.rows_by_iid.get(iid) if iid else None
@@ -4535,6 +5254,28 @@ class MacetaApp(tk.Tk):
         m.add_command(label="✅ Dar por buena → Listas",
                       command=self.on_mark_verified,
                       state=("normal" if row else "disabled"))
+        m.add_command(label="🧾 Historial de esta canción…",
+                      command=self.on_song_history,
+                      state=("normal" if row else "disabled"))
+        n_desc = len(rejects_for(row["path"])) if row else 0
+        m.add_command(
+            label=(f"🚫 Olvidar {n_desc} descarte(s) de esta canción"
+                   if n_desc else "🚫 Sin descartes para esta canción"),
+            command=self.on_forget_rejects,
+            state=("normal" if n_desc else "disabled"))
+        es_descarga = bool(row and row.get("es_descarga"))
+        m.add_command(label="📥 Mandar a la biblioteca…",
+                      command=self.on_move_to_library,
+                      state=("normal" if es_descarga else "disabled"))
+        m.add_command(label="🗑 Tirar esta descarga a la papelera",
+                      command=self.on_trash_downloads,
+                      state=("normal" if es_descarga else "disabled"))
+        n_desc = sum(1 for r in self.rows_by_iid.values()
+                     if r.get("descartada"))
+        m.add_command(
+            label=f"🧹 Tirar las {n_desc} descargas descartadas",
+            command=lambda: self.on_trash_downloads(solo_descartadas=True),
+            state=("normal" if n_desc else "disabled"))
         m.add_command(label="Bajar con Soulseek…",
                       command=self.on_slsk_search,
                       state=("normal" if row else "disabled"))
@@ -4861,6 +5602,87 @@ class MacetaApp(tk.Tk):
             daemon=True,
         ).start()
 
+    VERSION_WATCH_MS = 45_000      # cada cuánto se mira el fichero
+
+    def _version_on_disk(self) -> str:
+        """Versión del maceta.py que hay AHORA en el disco.
+
+        Si alguien te copia una versión nueva encima (o la auto-
+        actualización la escribe), el proceso que corre sigue siendo el
+        viejo hasta que se reinicia: esto es lo que lo detecta."""
+        try:
+            return _parse_version(
+                Path(__file__).read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            return ""
+
+    def _start_version_watch(self):
+        self._version_avisada = VERSION
+        self.after(self.VERSION_WATCH_MS, self._version_watch_tick)
+
+    def _version_watch_tick(self):
+        self._check_version_on_disk()
+        self.after(self.VERSION_WATCH_MS, self._version_watch_tick)
+
+    def _check_version_on_disk(self):
+        nueva = self._version_on_disk()
+        if not nueva or nueva == getattr(self, "_version_avisada", VERSION):
+            return
+        if _version_tuple(nueva) <= _version_tuple(VERSION):
+            return                       # no avisamos de ir hacia atrás
+        self._version_avisada = nueva
+        self._show_update_banner(nueva)
+
+    def _show_update_banner(self, nueva):
+        """Barra fija arriba hasta que reinicies. Sin robar el foco: el
+        amigo puede estar en mitad de una descarga."""
+        log.info("hay una versión nueva en disco: %s (corriendo %s)",
+                 nueva, VERSION)
+        audit("update", modo="auto",
+              detalle=f"versión nueva en disco: {nueva} (corriendo {VERSION})")
+        if getattr(self, "_update_bar", None):
+            try:
+                self._update_bar.destroy()
+            except Exception:
+                pass
+        barra = tk.Frame(self, padx=8, pady=5, bg="#1f6f3f")
+        barra.pack(fill=tk.X, side=tk.TOP, before=self.notebook)
+        tk.Label(barra, bg="#1f6f3f", fg="white",
+                 font=("TkDefaultFont", 12, "bold"),
+                 text=f"⬆  Maceta {nueva} está lista (tú tienes la "
+                      f"{VERSION}). Reinicia para usarla."
+                 ).pack(side=tk.LEFT)
+        tk.Button(barra, text="Reiniciar ahora",
+                  command=self.on_restart_for_update).pack(side=tk.LEFT,
+                                                           padx=10)
+        tk.Label(barra, text="✕", bg="#1f6f3f", fg="white",
+                 cursor="pointinghand",
+                 font=("TkDefaultFont", 12, "bold")).pack(side=tk.RIGHT)
+        barra.winfo_children()[-1].bind("<Button-1>",
+                                        lambda _e: barra.destroy())
+        self._update_bar = barra
+        self.status.set(f"⬆ Versión {nueva} lista — reinicia cuando puedas")
+
+    def on_restart_for_update(self):
+        """Guarda y relanza el mismo proceso con el fichero nuevo."""
+        nueva = self._version_on_disk()
+        if not messagebox.askyesno(
+            "Maceta",
+            f"¿Reiniciar ahora para pasar a la {nueva}?\n\n"
+            "Se guarda todo lo que tienes (carpeta, cola de búsqueda, "
+            "paneles). Las descargas en curso las retoma slskd."):
+            return
+        audit("update", modo="manual",
+              detalle=f"reinicio para actualizar a {nueva}")
+        try:
+            self._save_current_state()
+            self._save_column_widths()
+            self._save_layout()
+            save_index()
+        except Exception:
+            log.exception("guardando antes de reiniciar")
+        restart_self()
+
     def _startup_update_check(self):
         cfg = load_config()
         if not cfg.get("auto_check_on_startup", True):
@@ -4949,8 +5771,7 @@ class MacetaApp(tk.Tk):
         self._update_pref_indicator()
 
     def _save_current_state(self):
-        save_user_state({
-            "last_folder":              self.folder.get(),
+        state = {
             "ask_quality":              bool(self.ask_quality_var.get()),
             "substitute":               bool(self.substitute_var.get()),
             "auto_flac_to_mp3":         bool(self.auto_flac_to_mp3_var.get()),
@@ -4989,6 +5810,8 @@ class MacetaApp(tk.Tk):
             "max_auto_requery":         int(self._num(self.max_auto_requery_var, 3)),
             "auto_substitute":          bool(self.auto_substitute_var.get()),
             "auto_escalate_fake":       bool(self.auto_escalate_var.get()),
+            "max_escalations":          int(self._num(self.max_escalations_var, 4)),
+            "stall_minutes":            int(self._num(self.stall_minutes_var, 10)),
             "restore_last_folder":      bool(self.restore_last_folder_var.get()),
             "use_index":                bool(self.use_index_var.get()),
             "banned_peers":             list(self.banned_peers),
@@ -4999,7 +5822,15 @@ class MacetaApp(tk.Tk):
             "show_all_downloads":       bool(self.show_all_dl_var.get()),
             "font_family":              self.font_family_var.get() or "",
             "ui_font_size":             int(self._num(self.ui_font_size_var, 0)),
-        })
+        }
+        # La carpeta solo se guarda cuando hay una: esta función ya corre al
+        # arrancar (antes de _restore_last_folder), y escribir "" ahí borraba
+        # la biblioteca guardada si la app se cerraba en ese hueco. Vaciar la
+        # lista la borra aparte, de forma explícita.
+        if self.folder.get():
+            state["last_folder"] = self.folder.get()
+        self._user_state.update(state)
+        save_user_state(state)
 
     @staticmethod
     def _num(var, default):
@@ -5028,11 +5859,6 @@ class MacetaApp(tk.Tk):
         escanear silenciosamente para restaurar el contexto de trabajo."""
         us = self._user_state
         last = us.get("last_folder") or ""
-        # Restaurar chip y toggle antes de escanear
-        if us.get("active_bucket") in BUCKETS:
-            self.active_bucket.set(us["active_bucket"])
-        if "filter_pending" in us:
-            self.filter_pending_sub_var.set(bool(us["filter_pending"]))
         if last and os.path.isdir(last) and self.restore_last_folder_var.get():
             self.folder.set(last)
             self.status.set(f"Restaurando carpeta previa: {last}")
@@ -5069,10 +5895,41 @@ class MacetaApp(tk.Tk):
         self._build_folder_explorer(left)
         parent = right
 
-        # Chips de estado (buckets). Cada chip filtra a un subconjunto.
-        self._chips_frame = ttk.Frame(parent, padding=(8, 4, 8, 0))
-        self._chips_frame.pack(fill=tk.X)
-        self.active_bucket = tk.StringVar(value="todas")
+        # Chips de estado (buckets) a la izquierda y, a la derecha del
+        # todo, el marcador de salud: dos placas de color que se leen de
+        # un vistazo desde lejos (lo pidió así el Mac de pruebas).
+        cabecera = ttk.Frame(parent)
+        cabecera.pack(fill=tk.X)
+        # Las placas van flotando en el hueco que queda a la derecha de
+        # las pestañas (arriba del todo), que es donde se ven desde lejos
+        # y donde las pidió el Mac de pruebas.
+        self._health_frame = ttk.Frame(self, padding=(6, 2, 2, 2))
+        self.health_ok_var = tk.StringVar(value="")
+        self.health_fake_var = tk.StringVar(value="")
+        self._health_ok = tk.Label(
+            self._health_frame, textvariable=self.health_ok_var,
+            font=("TkDefaultFont", 14, "bold"), fg="white",
+            bg=self.colors.get("verdict_OK", "#0a7f2e"),
+            padx=10, pady=3, width=7, anchor="center")
+        self._health_ok.pack(side=tk.LEFT, padx=(0, 4))
+        self._health_fake = tk.Label(
+            self._health_frame, textvariable=self.health_fake_var,
+            font=("TkDefaultFont", 14, "bold"), fg="white",
+            bg=self.colors.get("verdict_FAKE", "#b0261f"),
+            padx=10, pady=3, width=7, anchor="center")
+        self._health_fake.pack(side=tk.LEFT)
+        self._health_ok._tip = Tooltip(self._health_ok, "Canciones listas")
+        self._health_fake._tip = Tooltip(self._health_fake,
+                                         "Canciones FAKE")
+        self._themed_widgets["health"] = [self._health_ok,
+                                          self._health_fake]
+        self._health_frame.place(in_=self.notebook, relx=1.0, x=-12, y=2,
+                                 anchor="ne")
+        self._chips_frame = ttk.Frame(cabecera, padding=(8, 4, 8, 0))
+        self._chips_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        guardado = self._user_state.get("active_bucket")
+        self.active_bucket = tk.StringVar(
+            value=guardado if guardado in BUCKETS else "todas")
         self.chip_labels = {}
         for i, (key, label) in enumerate(CHIP_DEFS):
             btn = ttk.Radiobutton(
@@ -5085,33 +5942,64 @@ class MacetaApp(tk.Tk):
         self._chips_cols = len(CHIP_DEFS)
         self._chips_frame.bind("<Configure>", self._reflow_chips)
 
-        # Filtro de biblioteca (solo oculta filas, no borra nada)
+        # Filtro de biblioteca (solo oculta filas, no borra nada).
+        #
+        # Dos frames: el filtro propiamente dicho y las herramientas de
+        # la tabla. Si no caben juntos en una fila, las herramientas se
+        # bajan a la suya en vez de comerse unas a otras — ya no hay que
+        # pelear por el sitio cada vez que se añade un botón.
         filt = ttk.Frame(parent, padding=(8, 0, 8, 4))
         filt.pack(fill=tk.X)
-        ttk.Label(filt, text="🔎 Filtrar (usa * y ?):").pack(side=tk.LEFT)
+
+        # Derecha primero (Tk reparte el sitio por orden de pack), y lo
+        # que no quepa va al menú «⋯»: así se pueden añadir acciones sin
+        # pelear por los píxeles de la fila.
+        ttk.Checkbutton(filt, text="Compacto",
+                        variable=self.compact_cols_var,
+                        command=self._apply_compact_cols
+                        ).pack(side=tk.RIGHT, padx=(6, 0))
+        self._font_controls(filt, lambda: self.tree, "biblio")
+        vistas = ttk.Frame(filt)
+        vistas.pack(side=tk.RIGHT, padx=(6, 0))
+        self.view_var = tk.StringVar(value="lista")
+        for valor, icono, ayuda in (
+                ("lista", "☰", "Ver la lista de siempre"),
+                ("espectros", "📈", "Ver los espectros en miniatura: "
+                                    "los fakes cantan a simple vista")):
+            b = ttk.Radiobutton(vistas, text=icono, value=valor,
+                                variable=self.view_var, width=3,
+                                style="Toolbutton",
+                                command=self._cambiar_vista)
+            b.pack(side=tk.LEFT)
+            b._tip = Tooltip(b, ayuda)
+        mas = ttk.Button(filt, text="⋯", width=3,
+                         command=self._menu_biblioteca)
+        mas.pack(side=tk.RIGHT, padx=(6, 0))
+        mas._tip = Tooltip(mas, "Más acciones de la biblioteca")
+        self._mas_btn = mas
+        self.pref_indicator_var = tk.StringVar(value="")
+        ttk.Label(filt, textvariable=self.pref_indicator_var,
+                  foreground="#888").pack(side=tk.RIGHT, padx=6)
+
+        ttk.Label(filt, text="🔎 Filtrar:").pack(side=tk.LEFT)
         self.filter_var = tk.StringVar()
-        filter_entry = ttk.Entry(filt, textvariable=self.filter_var, width=28)
+        filter_entry = ttk.Entry(filt, textvariable=self.filter_var, width=18)
         filter_entry.pack(side=tk.LEFT, padx=6)
+        filter_entry._tip = Tooltip(
+            filter_entry, "Filtra por nombre. Admite comodines * y ?")
         self.filter_var.trace_add("write", lambda *_: self._apply_filter())
-        self.filter_effective_var = tk.StringVar(value="(sin filtro)")
-        ttk.Label(filt, textvariable=self.filter_effective_var,
-                  foreground="#666").pack(side=tk.LEFT, padx=4)
         ttk.Button(filt, text="Limpiar",
                    command=lambda: self.filter_var.set("")).pack(side=tk.LEFT)
-        self.filter_pending_sub_var = tk.BooleanVar(value=False)
+        self.filter_pending_sub_var = tk.BooleanVar(
+            value=bool(self._user_state.get("filter_pending", False)))
         ttk.Checkbutton(
             filt, text="Solo pdtes. sustituir",
             variable=self.filter_pending_sub_var,
             command=self._apply_filter,
         ).pack(side=tk.LEFT, padx=8)
-        ttk.Checkbutton(filt, text="Compacto",
-                        variable=self.compact_cols_var,
-                        command=self._apply_compact_cols
-                        ).pack(side=tk.RIGHT, padx=(0, 6))
-        self._font_controls(filt, lambda: self.tree, "biblio")
-        self.pref_indicator_var = tk.StringVar(value="")
-        ttk.Label(filt, textvariable=self.pref_indicator_var,
-                  foreground="#888").pack(side=tk.RIGHT, padx=8)
+        self.filter_effective_var = tk.StringVar(value="(sin filtro)")
+        ttk.Label(filt, textvariable=self.filter_effective_var,
+                  foreground="#666").pack(side=tk.LEFT, padx=4)
 
         cols = ("tec", "codec", "bitrate", "sr", "dur", "bpm", "cutoff",
                 "verdict", "detail", "slsk")
@@ -5131,6 +6019,14 @@ class MacetaApp(tk.Tk):
             parent, columns=cols, show="tree headings", selectmode="extended"
         )
         mid.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
+        self._lista_wrap = mid
+        self._galeria_wrap = ttk.Frame(parent)
+        self._galeria = panel_con_scroll(self._galeria_wrap)
+        self._gal_celdas = {}     # iid -> (frame, label de imagen, etiquetas)
+        self._gal_imgs = {}       # iid -> PhotoImage (si se suelta, desaparece)
+        self._gal_huecos = []     # imágenes vacías que reservan el tamaño
+        self._gal_gen = 0
+        self._gal_mostradas = 0
         self.tree.heading("#0", text="Archivo")
         self.tree.column("#0", width=260, minwidth=180,
                          anchor=tk.W, stretch=False)
@@ -5144,35 +6040,44 @@ class MacetaApp(tk.Tk):
             self.tree.tag_configure(v, foreground=color)
         self._apply_compact_cols()
         self.tree.bind("<Double-1>", self.on_show_spectrum)
+        self.tree.bind("<<TreeviewSelect>>",
+                       lambda _e: self._gal_pintar_seleccion(), add="+")
         self.bind_all("<Control-a>", self._select_all_tree)
         self.bind_all("<Command-a>", self._select_all_tree)
 
         # Miniplayer + acciones rápidas de batch
         player = ttk.Frame(parent, padding=(8, 6, 8, 0))
         player.pack(fill=tk.X)
+        self._player_row = player
         icon_button(player, "▶", "Reproducir la seleccionada",
                     self.on_play_selected, side=tk.LEFT)
         icon_button(player, "⏹", "Parar", self.on_stop_playback,
-                    side=tk.LEFT, padx=6)
+                    side=tk.LEFT, padx=3)
         ttk.Separator(player, orient="vertical").pack(
-            side=tk.LEFT, fill=tk.Y, padx=8)
+            side=tk.LEFT, fill=tk.Y, padx=5)
         self.analyze_btn_var = tk.StringVar(value="Analizar todas")
         self._analyze_btn = icon_button(
             player, "🔎", "Analizar todas", self.on_analyze_all,
             side=tk.LEFT)
         icon_button(player, "🔄", "Re-analizar ignorando el índice",
-                    self.on_reanalyze, side=tk.LEFT, padx=6)
+                    self.on_reanalyze, side=tk.LEFT, padx=3)
         self.fakes_btn_var = tk.StringVar(value="Buscar fakes")
         self._fakes_btn = icon_button(
             player, "⬇", "Buscar en Soulseek las FAKE",
-            self.on_slsk_fakes, side=tk.LEFT, padx=6)
+            self.on_slsk_fakes, side=tk.LEFT, padx=3)
         icon_button(player, "✅", "Dar por buenas las sustituidas → Listas "
                     "(ya verificadas, no re-analiza)",
-                    self.on_mark_verified, side=tk.LEFT, padx=6)
+                    self.on_mark_verified, side=tk.LEFT, padx=3)
+        icon_button(player, "❌", "Quitar de Sustituidas las que siguen "
+                    "siendo FAKE: vuelven a FAKE para rebuscarlas",
+                    self.on_unmark_substituted, side=tk.LEFT, padx=3)
         ttk.Separator(player, orient="vertical").pack(
-            side=tk.LEFT, fill=tk.Y, padx=8)
+            side=tk.LEFT, fill=tk.Y, padx=5)
+        icon_button(player, "📥", "Mandar a tu biblioteca lo seleccionado "
+                    "de «⬇ Descargas»", self.on_move_to_library,
+                    side=tk.LEFT)
         icon_button(player, "🗑", "Mover a archivo/ (no borra de verdad)",
-                    self.on_delete_selected, side=tk.LEFT)
+                    self.on_delete_selected, side=tk.LEFT, padx=3)
         # Lo que suena se dice en la barra de estado: el cuadro de aquí
         # ocupaba media barra para repetir lo mismo.
 
@@ -5191,24 +6096,418 @@ class MacetaApp(tk.Tk):
         ttk.Checkbutton(opts, text="Sustituir original",
                         variable=self.substitute_var,
                         command=self._update_pref_indicator
-                        ).pack(side=tk.LEFT, padx=12)
-        ttk.Checkbutton(opts, text="Autoconv FLAC→MP3 320",
-                        variable=self.auto_flac_to_mp3_var,
-                        command=self._update_pref_indicator
-                        ).pack(side=tk.LEFT)
+                        ).pack(side=tk.LEFT, padx=8)
+        cb = ttk.Checkbutton(opts, text="Autoconv FLAC→MP3",
+                             variable=self.auto_flac_to_mp3_var,
+                             command=self._update_pref_indicator)
+        cb.pack(side=tk.LEFT)
+        cb._tip = Tooltip(cb, "Tras bajar un FLAC, lo pasa a MP3 320 "
+                              "y borra el FLAC")
         ttk.Checkbutton(opts, text="Forzar 320",
                         variable=self.force_320_var,
                         command=self._update_pref_indicator
-                        ).pack(side=tk.LEFT, padx=12)
-        ttk.Checkbutton(opts, text="Si FAKE, probar siguiente versión",
-                        variable=self.auto_escalate_var,
-                        command=self._update_pref_indicator
-                        ).pack(side=tk.LEFT)
+                        ).pack(side=tk.LEFT, padx=8)
+        cb = ttk.Checkbutton(opts, text="Si FAKE, la siguiente",
+                             variable=self.auto_escalate_var,
+                             command=self._update_pref_indicator)
+        cb.pack(side=tk.LEFT)
+        cb._tip = Tooltip(cb, "Si la descarga sigue siendo FAKE, baja sola "
+                              "la siguiente mejor versión de esa búsqueda")
 
 
     # ---------- Pestaña de estadísticas ----------
 
     def _build_stats_tab(self, parent):
+        """Dos vistas: el resumen de la biblioteca y el registro de todo
+        lo que Maceta ha hecho (auditoría)."""
+        self.stats_notebook = ttk.Notebook(parent)
+        self.stats_notebook.pack(fill=tk.BOTH, expand=True)
+        resumen = ttk.Frame(self.stats_notebook)
+        cortes = ttk.Frame(self.stats_notebook)
+        auditoria = ttk.Frame(self.stats_notebook)
+        self.stats_notebook.add(resumen, text="📊 Resumen")
+        self.stats_notebook.add(cortes, text="📉 Cortes")
+        self.stats_notebook.add(auditoria, text="🧾 Auditoría")
+        self._build_stats_resumen(resumen)
+        self._build_cutoff_tab(cortes)
+        self._build_audit_view(auditoria)
+
+    def _build_cutoff_tab(self, parent):
+        """Dónde cae el corte de tu música y qué marcaría cada umbral.
+
+        Mover el umbral no re-analiza nada: el corte ya está medido, lo
+        único que cambia es el veredicto, así que se ve al instante."""
+        top = ttk.Frame(parent, padding=(10, 10, 10, 2))
+        top.pack(fill=tk.X)
+        ttk.Button(top, text="↻ Calcular",
+                   command=self._refresh_cutoff_chart).pack(side=tk.LEFT)
+        ttk.Label(top, text="   Umbral para marcar FAKE:").pack(side=tk.LEFT)
+        self.cut_umbral_var = tk.IntVar(
+            value=int(self._num(self.fake_cutoff_floor_hz, 16000)))
+        escala = ttk.Scale(top, from_=14000, to=21500, length=320,
+                           variable=self.cut_umbral_var,
+                           command=lambda _v: self._cutoff_umbral_movido())
+        escala.pack(side=tk.LEFT, padx=8)
+        self.cut_umbral_lbl = ttk.Label(top, width=10,
+                                        font=("TkDefaultFont", 13, "bold"))
+        self.cut_umbral_lbl.pack(side=tk.LEFT)
+        self._cut_aplicar = ttk.Button(top, text="Usar este umbral",
+                                       command=self._aplicar_umbral_corte)
+        self._cut_aplicar.pack(side=tk.RIGHT)
+
+        self.cut_resumen_var = tk.StringVar(
+            value="Pulsa ↻ para ver dónde cae el corte de tu biblioteca.")
+        ttk.Label(parent, textvariable=self.cut_resumen_var,
+                  foreground="#666", padding=(10, 0, 10, 6),
+                  wraplength=1100, justify="left").pack(fill=tk.X)
+
+        self._cut_fig = Figure(figsize=(9, 3.4), dpi=100)
+        self._cut_ax = self._cut_fig.add_subplot(111)
+        self._cut_canvas = FigureCanvasTkAgg(self._cut_fig, master=parent)
+        self._cut_canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True,
+                                              padx=10, pady=(0, 6))
+        wrap, self.cut_tree = make_scrollable_tree(
+            parent, columns=("fakes", "pct"), show="tree headings",
+            selectmode="browse", height=6)
+        wrap.pack(fill=tk.X, padx=10, pady=(0, 10))
+        self.cut_tree.heading("#0", text="Si pones el umbral en…")
+        self.cut_tree.column("#0", width=260, anchor=tk.W)
+        self.cut_tree.heading("fakes", text="Quedarían FAKE")
+        self.cut_tree.column("fakes", width=140, anchor=tk.E)
+        self.cut_tree.heading("pct", text="% de la biblioteca")
+        self.cut_tree.column("pct", width=160, anchor=tk.E)
+        self._cutoff_umbral_movido()
+
+    def _cortes_de_la_biblioteca(self) -> list:
+        """Cortes medidos de lo cargado, sin contar los lossless (a esos
+        el corte no les dice nada)."""
+        return [r["cutoff_hz"] for r in self.rows_by_iid.values()
+                if r.get("cutoff_hz")
+                and (r.get("codec") or "").lower() not in LOSSLESS_EXTS]
+
+    def _cutoff_umbral_movido(self):
+        umbral = int(self.cut_umbral_var.get())
+        self.cut_umbral_lbl.configure(text=f"{umbral} Hz")
+        cortes = getattr(self, "_cut_datos", None)
+        if cortes:
+            n = sum(1 for c in cortes if c < umbral)
+            self.cut_resumen_var.set(
+                f"Con {umbral} Hz quedarían {n} FAKE de {len(cortes)} "
+                f"({100 * n / len(cortes):.0f} %). Mover el umbral no "
+                f"re-analiza: el corte ya está medido.")
+            self._pintar_cutoff_chart()
+
+    def _refresh_cutoff_chart(self):
+        self._cut_datos = self._cortes_de_la_biblioteca()
+        if not self._cut_datos:
+            self.cut_resumen_var.set(
+                "No hay cortes medidos todavía: analiza la biblioteca.")
+            return
+        self._pintar_cutoff_chart()
+        self._llenar_tabla_umbrales()
+        self._cutoff_umbral_movido()
+
+    def _pintar_cutoff_chart(self):
+        cortes = getattr(self, "_cut_datos", None)
+        if not cortes:
+            return
+        umbral = int(self.cut_umbral_var.get())
+        centros, cuentas = cutoff_histogram(cortes)
+        ax = self._cut_ax
+        ax.clear()
+        colores = [self.colors.get("verdict_FAKE", "#b0261f") if c < umbral
+                   else self.colors.get("verdict_OK", "#0a7f2e")
+                   for c in centros]
+        ax.bar(centros / 1000.0, cuentas, width=0.22, color=colores)
+        ax.axvline(umbral / 1000.0, color="#000000", linewidth=1.4,
+                   linestyle="--")
+        ax.set_xlabel("Corte espectral (kHz)")
+        ax.set_ylabel("Canciones")
+        ax.set_xlim(10, 22.3)
+        for khz, txt in ((16, "128"), (19, "192"), (20.5, "320")):
+            ax.axvline(khz, color="#999999", linewidth=0.6, linestyle=":")
+            ax.text(khz, ax.get_ylim()[1] * 0.95, txt, fontsize=7,
+                    color="#888888", ha="center")
+        self._cut_fig.tight_layout()
+        self._cut_canvas.draw_idle()
+
+    def _llenar_tabla_umbrales(self):
+        cortes = self._cut_datos
+        self.cut_tree.delete(*self.cut_tree.get_children())
+        total = len(cortes)
+        for u in (16000, 18000, 19000, 19500, 20000, 20500):
+            n = sum(1 for c in cortes if c < u)
+            self.cut_tree.insert("", tk.END, text=f"{u} Hz",
+                                 values=(n, f"{100 * n / total:.0f} %"))
+
+    def _aplicar_umbral_corte(self):
+        """Guarda el umbral y vuelve a juzgar sin re-analizar nada."""
+        umbral = int(self.cut_umbral_var.get())
+        self.fake_cutoff_floor_hz.set(umbral)
+        self._save_current_state()
+        apply_tunables()
+        cambiadas = self._rejudge_all()
+        audit("ajustes", modo="manual",
+              detalle=f"umbral de FAKE a {umbral} Hz ({cambiadas} veredictos "
+                      f"recalculados)")
+        self.status.set(f"Umbral de FAKE: {umbral} Hz — {cambiadas} "
+                        f"veredicto(s) actualizados")
+        self._refresh_cutoff_chart()
+
+    def _rejudge_all(self) -> int:
+        """Recalcula el veredicto de todo lo analizado a partir del corte
+        que ya está medido. No decodifica nada: es instantáneo."""
+        cambiadas = 0
+        for iid, row in self.rows_by_iid.items():
+            if not row.get("analyzed") or not row.get("cutoff_hz"):
+                continue
+            verdict, detail = judge(row.get("bitrate_kbps"),
+                                    row["cutoff_hz"], row.get("codec"))
+            if verdict == row.get("verdict") and detail == row.get("detail"):
+                continue
+            row["verdict"], row["detail"] = verdict, detail
+            cambiadas += 1
+            if self.tree.exists(iid):
+                self.tree.item(iid, values=self._row_values(row),
+                               tags=(verdict or "PENDING",))
+        if cambiadas:
+            self._schedule_filter_refresh()
+            self._schedule_folder_refresh(rebuild=True)
+        return cambiadas
+
+    AUDIT_PERIODOS = [("Hoy", 0), ("Últimos 7 días", 6),
+                      ("Últimos 30 días", 29), ("Todo", None)]
+
+    def _build_audit_view(self, parent):
+        """Todo lo que Maceta le ha hecho a tu música, por días.
+
+        Se lee del fichero, no de memoria: el histórico sigue ahí
+        aunque reinicies, y se puede auditar canción por canción."""
+        top = ttk.Frame(parent, padding=(10, 10, 10, 4))
+        top.pack(fill=tk.X)
+        ttk.Label(top, text="Periodo:").pack(side=tk.LEFT)
+        self.audit_periodo_var = tk.StringVar(value="Últimos 7 días")
+        ttk.Combobox(top, textvariable=self.audit_periodo_var, width=16,
+                     state="readonly",
+                     values=[n for n, _ in self.AUDIT_PERIODOS]).pack(
+                         side=tk.LEFT, padx=(4, 12))
+        ttk.Label(top, text="Evento:").pack(side=tk.LEFT)
+        self.audit_evento_var = tk.StringVar(value="Todos")
+        ttk.Combobox(top, textvariable=self.audit_evento_var, width=20,
+                     state="readonly",
+                     values=["Todos"] + [f"{e} {n}" for e, n in
+                                         AUDIT_EVENTS.values()]).pack(
+                                             side=tk.LEFT, padx=(4, 12))
+        ttk.Label(top, text="Buscar:").pack(side=tk.LEFT)
+        self.audit_texto_var = tk.StringVar(value="")
+        caja = ttk.Entry(top, textvariable=self.audit_texto_var, width=22)
+        caja.pack(side=tk.LEFT, padx=(4, 12))
+        caja.bind("<Return>", lambda _e: self.on_refresh_audit())
+        icon_button(top, "↻", "Releer el registro", self.on_refresh_audit,
+                    side=tk.LEFT)
+        icon_button(top, "⬇", "Exportar lo que se ve a CSV",
+                    self.on_export_audit, side=tk.LEFT, padx=6)
+        self._font_controls(top, lambda: self.audit_tree, "audit")
+
+        self.audit_resumen_var = tk.StringVar(
+            value="Pulsa ↻ para leer el registro.")
+        ttk.Label(parent, textvariable=self.audit_resumen_var,
+                  foreground="#666", padding=(10, 0, 10, 6),
+                  wraplength=1100, justify="left").pack(fill=tk.X)
+
+        cols = ("hora", "evento", "cancion", "modo", "peer", "detalle")
+        wrap, self.audit_tree = make_scrollable_tree(
+            parent, columns=cols, show="tree headings",
+            selectmode="browse")
+        wrap.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+        self.audit_tree.heading("#0", text="Día")
+        self.audit_tree.column("#0", width=210, minwidth=120, anchor=tk.W)
+        for c, (t, w) in [("hora",    ("Hora",    70)),
+                          ("evento",  ("Evento",  150)),
+                          ("cancion", ("Canción", 300)),
+                          ("modo",    ("Quién",   90)),
+                          ("peer",    ("Peer",    130)),
+                          ("detalle", ("Detalle", 320))]:
+            self.audit_tree.heading(c, text=t)
+            self.audit_tree.column(c, width=w, minwidth=max(40, w // 2),
+                                   anchor=tk.W, stretch=False)
+        self.audit_tree.tag_configure("dia",
+                                      font=("TkDefaultFont", 12, "bold"))
+        self.audit_tree.bind("<Double-1>", self.on_audit_detail)
+        self._audit_regs = {}        # iid del tree -> registro completo
+
+    def on_refresh_audit(self, _event=None):
+        periodo = dict(self.AUDIT_PERIODOS).get(
+            self.audit_periodo_var.get(), 6)
+        desde = ""
+        if periodo is not None:
+            desde = time.strftime(
+                "%Y-%m-%d", time.localtime(time.time() - periodo * 86400))
+        etiqueta = self.audit_evento_var.get()
+        eventos = None
+        for clave, (emoji, nombre) in AUDIT_EVENTS.items():
+            if etiqueta == f"{emoji} {nombre}":
+                eventos = {clave}
+                break
+        texto = self.audit_texto_var.get().strip()
+        self.audit_resumen_var.set("Leyendo el registro…")
+        threading.Thread(
+            target=self._audit_worker, args=(desde, eventos, texto),
+            daemon=True, name="audit").start()
+
+    def _audit_worker(self, desde, eventos, texto):
+        regs = read_audit(desde=desde, eventos=eventos, texto=texto)
+        self._marshal(self._fill_audit_tree, regs)
+
+    def _fill_audit_tree(self, regs):
+        self.audit_tree.delete(*self.audit_tree.get_children())
+        self._audit_regs = {}
+        por_dia = {}
+        for reg in regs:
+            por_dia.setdefault((reg.get("ts") or "")[:10], []).append(reg)
+        hoy = time.strftime("%Y-%m-%d")
+        for dia in sorted(por_dia, reverse=True):
+            eventos = por_dia[dia]
+            nodo = self.audit_tree.insert(
+                "", "end", text=f"{dia}  ·  {len(eventos)} eventos",
+                open=(dia == hoy), tags=("dia",))
+            for reg in eventos:
+                iid = self.audit_tree.insert(
+                    nodo, "end", text="", values=(
+                        (reg.get("ts") or "")[11:19],
+                        audit_label(reg),
+                        reg.get("nombre") or reg.get("fichero") or "—",
+                        AUDIT_MODES.get(reg.get("modo"), reg.get("modo") or "—"),
+                        reg.get("peer") or "—",
+                        reg.get("detalle") or "",
+                    ))
+                self._audit_regs[iid] = reg
+        st = audit_stats(regs)
+        if not regs:
+            self.audit_resumen_var.set(
+                "No hay nada registrado con esos filtros todavía.")
+            return
+        trozos = []
+        for clave, (emoji, nombre) in AUDIT_EVENTS.items():
+            n = st["por_evento"].get(clave)
+            if n:
+                trozos.append(f"{emoji} {n} {nombre.lower()}")
+        auto = st["por_modo"].get("auto", 0)
+        manual = st["por_modo"].get("manual", 0)
+        pico = max(st["por_hora"], key=st["por_hora"].get, default=None)
+        extra = f" · hora más movida: {pico}:00" if pico else ""
+        self.audit_resumen_var.set(
+            f"{st['total']} eventos en {len(st['por_dia'])} día(s): "
+            + " · ".join(trozos)
+            + f"  |  {auto} automáticos, {manual} a mano{extra}"
+            + "  ·  doble clic en una fila para el detalle completo")
+
+    def on_audit_detail(self, _event=None):
+        sel = self.audit_tree.selection()
+        reg = self._audit_regs.get(sel[0]) if sel else None
+        if not reg:
+            return
+        AuditDetailDialog(self, reg)
+
+    def on_export_audit(self):
+        if not self._audit_regs:
+            messagebox.showinfo("Maceta", "No hay nada que exportar.")
+            return
+        destino = filedialog.asksaveasfilename(
+            title="Exportar auditoría", defaultextension=".csv",
+            initialfile="maceta-auditoria.csv",
+            filetypes=[("CSV", "*.csv")])
+        if not destino:
+            return
+        campos = ["ts", "ev", "modo", "nombre", "cancion", "peer",
+                  "detalle", "nueva", "archivada", "query", "fichero", "v"]
+        try:
+            with open(destino, "w", newline="", encoding="utf-8") as fh:
+                w = csv.DictWriter(fh, fieldnames=campos,
+                                   extrasaction="ignore")
+                w.writeheader()
+                for reg in self._audit_regs.values():
+                    w.writerow(reg)
+        except OSError as e:
+            messagebox.showerror("Maceta", f"No se pudo exportar: {e}")
+            return
+        self.status.set(f"Auditoría exportada: {destino}")
+
+    def on_run_tests(self):
+        """Pasa la suite de tests de esta versión y enseña el resultado."""
+        TestsDialog(self)
+
+    def on_trash_downloads(self, solo_descartadas=False):
+        """Tira a la papelera descargas que ya no quieren vivir ahí.
+
+        A la papelera, no `os.remove`: si alguien se equivoca, se
+        recupera desde el Finder."""
+        if solo_descartadas:
+            objetivo = [(i, r) for i, r in self.rows_by_iid.items()
+                        if r.get("es_descarga") and r.get("descartada")]
+            que = "descartada(s)"
+        else:
+            objetivo = [(i, self.rows_by_iid[i]) for i in self.tree.selection()
+                        if self.rows_by_iid.get(i, {}).get("es_descarga")]
+            que = "descarga(s)"
+        if not objetivo:
+            messagebox.showinfo(
+                "Maceta",
+                "No hay descargas descartadas que tirar."
+                if solo_descartadas else
+                "Selecciona descargas de «⬇ Descargas».")
+            return
+        if not messagebox.askyesno(
+            "Maceta",
+            f"¿Tirar {len(objetivo)} {que} a la papelera?\n\n"
+            "No se borran de verdad: van a la papelera del sistema y "
+            "puedes recuperarlas desde el Finder."):
+            return
+        tiradas = 0
+        for iid, row in objetivo:
+            try:
+                to_trash(row["path"])
+            except Exception as e:
+                log.warning("no se pudo tirar %s: %s", row["path"], e)
+                continue
+            audit("borrado", cancion=row["path"], modo="manual",
+                  detalle="descarga tirada a la papelera")
+            remove_download_link(Path(row["path"]).name)
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+            self.rows_by_iid.pop(iid, None)
+            tiradas += 1
+        self._schedule_filter_refresh()
+        self._schedule_folder_refresh(rebuild=True)
+        self.status.set(f"🗑 {tiradas} descarga(s) a la papelera")
+
+    def on_forget_rejects(self):
+        """Vuelve a permitir las versiones que se habían descartado.
+
+        Por si descartaste de más: sin esto, una canción podría quedarse
+        sin candidatas para siempre."""
+        sel = [i for i in self.tree.selection() if i in self.rows_by_iid]
+        if not sel:
+            return
+        total = 0
+        for iid in sel:
+            total += forget_rejects(self.rows_by_iid[iid]["path"])
+        self.status.set(f"🚫 {total} descarte(s) olvidados: esas versiones "
+                        f"vuelven a estar disponibles")
+
+    def on_song_history(self):
+        """Historial de auditoría de la canción seleccionada."""
+        sel = [i for i in self.tree.selection() if i in self.rows_by_iid]
+        if not sel:
+            return
+        row = self.rows_by_iid[sel[0]]
+        regs = read_audit(cancion=row["path"])
+        # Una canción sustituida cambió de ruta: busca también por nombre
+        if not regs:
+            regs = read_audit(texto=Path(row["path"]).stem)
+        AuditHistoryDialog(self, row["name"], regs)
+
+    def _build_stats_resumen(self, parent):
         top = ttk.Frame(parent, padding=(10, 10, 10, 4))
         top.pack(fill=tk.X)
         ttk.Button(top, text="📊 Calcular estadísticas",
@@ -5293,10 +6592,28 @@ class MacetaApp(tk.Tk):
 
     FONT_MIN, FONT_MAX = 8, 22
 
-    def _font_controls(self, parent, tree_getter, key):
-        """Dos iconitos A− / A+ que cambian la letra solo de esa tabla."""
+    #: tablas cuyas columnas se pueden elegir y ordenar (clave -> nombre)
+    TABLAS = {
+        "biblio":      "Biblioteca",
+        "searches":    "Actividad · Búsquedas",
+        "results":     "Actividad · Resultados",
+        "activity_dl": "Actividad · Descargas",
+        "downloads":   "Pestaña Descargas",
+        "audit":       "Estadísticas · Auditoría",
+        "folders":     "Panel de carpetas",
+    }
+
+    def _font_controls(self, parent, tree_getter, key, columnas=True):
+        """A− / A+ para la letra de esa tabla y ☰ para sus columnas."""
         box = ttk.Frame(parent)
         box.pack(side=tk.RIGHT)
+        self._column_trees[key] = tree_getter
+        if columnas and key in self.TABLAS:
+            cols = ttk.Button(box, text="☰", width=3,
+                              command=lambda k=key: self.on_configure_columns(k))
+            cols.pack(side=tk.LEFT, padx=(0, 6))
+            cols._tip = Tooltip(cols, "Elegir las columnas de esta tabla "
+                                      "y su orden")
         menos = ttk.Button(box, text="A−", width=3,
                            command=lambda: self._bump_font(tree_getter, key, -1))
         menos.pack(side=tk.LEFT)
@@ -5416,6 +6733,10 @@ class MacetaApp(tk.Tk):
             pass
 
     def _bump_font(self, tree_getter, key, delta):
+        if (key == "biblio" and getattr(self, "view_var", None)
+                and self.view_var.get() == "espectros"):
+            self._gal_zoom(delta)       # en la galería, A−/A+ es el zoom
+            return
         tree = tree_getter() if callable(tree_getter) else tree_getter
         if tree is None:
             return
@@ -5468,19 +6789,27 @@ class MacetaApp(tk.Tk):
     # ---------- Explorador de carpetas ----------
 
     def _build_folder_explorer(self, parent):
-        sel = ttk.Frame(parent, padding=(8, 8, 4, 2))
-        sel.pack(fill=tk.X)
-        b = ttk.Button(sel, text="📂", command=self.on_pick, width=4)
+        # Todo en una fila: el selector, la carpeta y los botones del
+        # panel. Cada fila que se ahorra aquí es una fila más de árbol.
+        head = ttk.Frame(parent, padding=(8, 6, 4, 2))
+        head.pack(fill=tk.X)
+        b = ttk.Button(head, text="📂", command=self.on_pick, width=3)
         b.pack(side=tk.LEFT)
         b._tip = Tooltip(b, "Elegir la carpeta de tu música")
-        ttk.Label(parent, textvariable=self.folder, foreground="#888",
-                  wraplength=230, justify="left",
-                  padding=(8, 0, 4, 4)).pack(fill=tk.X)
-
-        head = ttk.Frame(parent, padding=(8, 0, 4, 2))
-        head.pack(fill=tk.X)
-        ttk.Label(head, text="Carpetas").pack(side=tk.LEFT)
+        icon_button(head, "🔄", "Re-escanear esta carpeta: busca lo nuevo "
+                    "y quita lo borrado", self.on_rescan_folder,
+                    side=tk.LEFT, padx=(4, 0))
+        icon_button(head, "📚", "Volver a toda la biblioteca",
+                    self._clear_folder_filter, side=tk.LEFT, padx=(4, 0))
         self._font_controls(head, lambda: self.folder_tree, "folders")
+        self.folder_short_var = tk.StringVar(value="(sin carpeta)")
+        ruta_lbl = ttk.Label(parent, textvariable=self.folder_short_var,
+                             foreground="#888", padding=(8, 0, 4, 2))
+        ruta_lbl.pack(fill=tk.X)
+        self._folder_tip = Tooltip(ruta_lbl, "")
+        self.folder.trace_add("write",
+                              lambda *_: self._update_folder_label())
+        self._update_folder_label()
         cols = ("n", "fake", "pend")
         wrap, self.folder_tree = make_scrollable_tree(
             parent, columns=cols, show="tree headings", selectmode="browse")
@@ -5499,13 +6828,20 @@ class MacetaApp(tk.Tk):
         self._folder_paths = {}      # iid -> ruta
         self.folder_filter = ""
 
-        btns = ttk.Frame(parent, padding=(8, 0, 0, 6))
-        btns.pack(fill=tk.X)
-        icon_button(btns, "🔄", "Re-escanear esta carpeta: busca lo nuevo "
-                    "y quita lo borrado", self.on_rescan_folder, side=tk.LEFT)
-        icon_button(btns, "📚", "Volver a toda la biblioteca",
-                    self._clear_folder_filter, side=tk.LEFT, padx=4)
         self._bind_context_menu(self.folder_tree, self._build_folder_context)
+
+    def _update_folder_label(self):
+        """La ruta entera no cabe en el panel: se enseña el final y el
+        resto va en el globo de ayuda."""
+        ruta = self.folder.get()
+        if not ruta:
+            self.folder_short_var.set("(sin carpeta)")
+            self._folder_tip.set_text("")
+            return
+        partes = Path(ruta).parts
+        corta = "…/" + "/".join(partes[-2:]) if len(partes) > 2 else ruta
+        self.folder_short_var.set(corta)
+        self._folder_tip.set_text(ruta)
 
     def _build_folder_context(self, iid):
         path = self._folder_paths.get(iid)
@@ -5543,16 +6879,42 @@ class MacetaApp(tk.Tk):
                 continue
             p = Path(row.get("path") or "")
             bucket = row_bucket(row)
+            if row.get("es_descarga"):
+                # Plano: slskd crea una carpeta por descarga y el árbol se
+                # llenaba de ramas de un solo tema. Solo la raíz y, si
+                # viene de la Wishlist, su grupo.
+                for clave in ((str(DOWNLOADS_DIR), self.WISHLIST_FILTER)
+                              if row.get("de_wishlist")
+                              else (str(DOWNLOADS_DIR),)):
+                    e = stats.setdefault(clave, [0, 0, 0])
+                    e[0] += 1
+                    e[1] += bucket == "fakes"
+                    e[2] += bucket == "sin_analizar"
+                continue
+            base = root
             d = p.parent
             while True:
                 s = stats.setdefault(str(d), [0, 0, 0])
                 s[0] += 1
                 s[1] += bucket == "fakes"
                 s[2] += bucket == "sin_analizar"
-                if str(d) == root or d == d.parent:
+                if str(d) == base or d == d.parent:
                     break
                 d = d.parent
         return stats
+
+    @staticmethod
+    def color_de_carpeta(n, fake, pend) -> str:
+        """Tag de color de una carpeta. Regla, dicha por el usuario:
+        roja si hay FAKE, verde en cuanto no queda ninguno.
+
+        El ámbar queda solo para la carpeta que todavía no has tocado
+        (ninguna analizada): ahí no se sabe si hay fakes o no."""
+        if fake:
+            return "hasfake"
+        if n and n - pend > 0:
+            return "clean"
+        return "pend" if n else ""
 
     def _refresh_folder_counts(self):
         """Actualiza solo los números del árbol, sin rehacerlo.
@@ -5568,8 +6930,10 @@ class MacetaApp(tk.Tk):
                 continue
             n, fake, pend = stats.get(path, [0, 0, 0])
             vals = (n, fake or "", pend or "")
-            if self.folder_tree.item(iid, "values") != vals:
-                tag = "hasfake" if fake else ("clean" if n and not pend else "")
+            tag = self.color_de_carpeta(n, fake, pend)
+            if (self.folder_tree.item(iid, "values") != vals
+                    or self.folder_tree.item(iid, "tags") != (
+                        (tag,) if tag else ())):
                 self.folder_tree.item(iid, values=vals,
                                       tags=(tag,) if tag else ())
 
@@ -5596,7 +6960,7 @@ class MacetaApp(tk.Tk):
 
         def insert(parent_iid, path, label):
             n, fake, pend = stats.get(path, [0, 0, 0])
-            tag = "hasfake" if fake else ("clean" if n and not pend else "")
+            tag = self.color_de_carpeta(n, fake, pend)
             iid = self.folder_tree.insert(
                 parent_iid, tk.END, text=label,
                 values=(n, fake or "", pend or ""),
@@ -5608,11 +6972,120 @@ class MacetaApp(tk.Tk):
 
         root_iid = insert("", root, f"📚 {Path(root).name or root}")
         self.folder_tree.item(root_iid, open=True)
+        # Lo descargado va aparte, debajo de la biblioteca: es música que
+        # todavía no has colocado en ningún sitio.
+        if str(DOWNLOADS_DIR) in stats:
+            dl_iid = insert("", str(DOWNLOADS_DIR), self.DOWNLOADS_LABEL)
+            self.folder_tree.item(dl_iid, open=True)
+            if self.WISHLIST_FILTER in stats:
+                insert(dl_iid, self.WISHLIST_FILTER, "🎧 De la Wishlist")
         for iid, path in self._folder_paths.items():
             if path == selected:
                 self.folder_tree.selection_set(iid)
                 self.folder_tree.see(iid)
                 break
+
+    def _pedir_carpeta_destino(self, cuantos):
+        inicial = (self.folder_filter if self.folder_filter not in
+                   ("", self.WISHLIST_FILTER, str(DOWNLOADS_DIR))
+                   else self.folder.get() or str(Path.home()))
+        return filedialog.askdirectory(
+            title=f"¿Dónde van {cuantos} tema(s)?", initialdir=inicial)
+
+    def mover_a_biblioteca(self, rutas, destino) -> tuple:
+        """Mueve ficheros a la carpeta elegida. Devuelve (nuevas, fallos).
+
+        No machaca nada: si ya hay un fichero con ese nombre, el nuevo
+        lleva sufijo. Cada movimiento queda en la auditoría."""
+        nuevas, fallos = {}, []
+        for ruta in rutas:
+            origen = Path(ruta)
+            final = Path(destino) / origen.name
+            if final.exists():
+                final = final.with_name(
+                    f"{origen.stem}.{int(time.time())}{origen.suffix}")
+            try:
+                shutil.move(str(origen), str(final))
+            except Exception as e:
+                fallos.append(f"{origen.name}: {e}")
+                continue
+            audit("movida", cancion=str(origen), modo="manual",
+                  detalle=f"a la biblioteca: {destino}", nueva=str(final))
+            remove_download_link(origen.name)
+            nuevas[str(origen)] = str(final)
+        return nuevas, fallos
+
+    def on_move_to_library(self):
+        """Mueve una descarga a la carpeta de la biblioteca que elijas."""
+        sel = [i for i in self.tree.selection()
+               if self.rows_by_iid.get(i, {}).get("es_descarga")]
+        if not sel:
+            messagebox.showinfo(
+                "Maceta", "Selecciona temas de «⬇ Descargas».")
+            return
+        destino = self._pedir_carpeta_destino(len(sel))
+        if not destino:
+            return
+        rutas = [self.rows_by_iid[i]["path"] for i in sel
+                 if i in self.rows_by_iid]
+        nuevas, fallos = self.mover_a_biblioteca(rutas, destino)
+        for iid in sel:
+            row = self.rows_by_iid.get(iid)
+            if not row or row["path"] not in nuevas:
+                continue
+            final = nuevas[row["path"]]
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+            self.rows_by_iid.pop(iid, None)
+            nueva_fila = scan_row(final)
+            hydrate_from_index(nueva_fila)
+            niid = self.tree.insert("", tk.END, text=nueva_fila["name"],
+                                    values=self._row_values(nueva_fila),
+                                    tags=(nueva_fila["verdict"] or "PENDING",))
+            self.rows_by_iid[niid] = nueva_fila
+        self._wish_update_paths(nuevas)
+        self._schedule_filter_refresh()
+        self._schedule_folder_refresh(rebuild=True)
+        self.status.set(f"📥 {len(nuevas)} tema(s) movidos a {destino}"
+                        + (f" · {len(fallos)} fallaron" if fallos else ""))
+        if fallos:
+            messagebox.showwarning("Maceta", "\n".join(fallos[:8]))
+
+    def _wish_update_paths(self, nuevas):
+        """Un tema de la Wishlist que se mueve sigue siendo el mismo: hay
+        que apuntar dónde ha quedado para que el doble clic lo abra."""
+        if not nuevas:
+            return
+        tocado = False
+        for it in getattr(self, "wishlist", []):
+            if it.get("path") in nuevas:
+                it["path"] = nuevas[it["path"]]
+                tocado = True
+        if tocado:
+            save_wishlist(self.wishlist)
+
+    def on_wish_move_to_library(self):
+        """Lo mismo, desde la pestaña Wishlist."""
+        items = [it for it in self._wish_selected_items()
+                 if it.get("path") and Path(it["path"]).exists()]
+        if not items:
+            messagebox.showinfo(
+                "Maceta",
+                "Selecciona temas ya descargados (los verdes).")
+            return
+        destino = self._pedir_carpeta_destino(len(items))
+        if not destino:
+            return
+        nuevas, fallos = self.mover_a_biblioteca(
+            [it["path"] for it in items], destino)
+        self._wish_update_paths(nuevas)
+        self._load_download_rows()
+        self._refresh_wishlist_tree()
+        self.status.set(f"📥 {len(nuevas)} tema(s) de la Wishlist movidos "
+                        f"a {destino}"
+                        + (f" · {len(fallos)} fallaron" if fallos else ""))
+        if fallos:
+            messagebox.showwarning("Maceta", "\n".join(fallos[:8]))
 
     def _on_folder_selected(self):
         sel = self.folder_tree.selection()
@@ -5640,6 +7113,8 @@ class MacetaApp(tk.Tk):
     def _in_folder_filter(self, row) -> bool:
         if not self.folder_filter:
             return True
+        if self.folder_filter == self.WISHLIST_FILTER:
+            return bool(row.get("de_wishlist"))
         p = str(Path(row.get("path") or ""))
         return p.startswith(self.folder_filter + os.sep)
 
@@ -6396,6 +7871,7 @@ class MacetaApp(tk.Tk):
         self._hidden_iids = now_hidden
 
         total = counts["todas"]
+        self._update_health_badge(counts, total)
         for key, base in CHIP_DEFS:
             btn = self.chip_labels.get(key)
             if btn is None:
@@ -6417,10 +7893,357 @@ class MacetaApp(tk.Tk):
             )
         self._update_scope_labels(visible)
         self._restore_view(anchor, yview0)
+        if getattr(self, "view_var", None) and self.view_var.get() == "espectros":
+            if getattr(self, "_gal_job", None):
+                try:
+                    self.after_cancel(self._gal_job)
+                except Exception:
+                    pass
+            self._gal_job = self.after(400, self._refresh_gallery)
         elapsed = time.time() - t0
         if elapsed > 0.1:
             log.info("apply_filter: %d rows en %.2fs", len(self.rows_by_iid),
                      elapsed)
+
+    def _update_health_badge(self, counts, total):
+        """Las dos placas de arriba a la derecha: qué parte de la
+        biblioteca está lista y qué parte es FAKE."""
+        if not hasattr(self, "health_ok_var"):
+            return
+        if not total:
+            self.health_ok_var.set("—")
+            self.health_fake_var.set("—")
+            return
+        listas = 100 * counts.get("listas", 0) / total
+        fakes = 100 * counts.get("fakes", 0) / total
+        self.health_ok_var.set(f"✅ {listas:.0f}%")
+        self.health_fake_var.set(f"❌ {fakes:.0f}%")
+        self._health_ok._tip.set_text(
+            f"{counts.get('listas', 0)} listas de {total} ({listas:.1f}%)")
+        self._health_fake._tip.set_text(
+            f"{counts.get('fakes', 0)} FAKE de {total} ({fakes:.1f}%) · "
+            f"{counts.get('sin_analizar', 0)} sin analizar")
+
+    #: tamaños de miniatura que recorren los botones A− / A+
+    GAL_MIN_COLS, GAL_MAX_COLS = 1, 6
+    GAL_MARGEN = 28           # padding + borde de cada celda
+    GAL_PROPORCION = 0.385    # alto respecto al ancho de la miniatura
+    GAL_PAGINA = 60           # cuántos se montan de golpe
+    GAL_HILOS = 3             # decodificar es lo caro; dibujar no
+
+    @property
+    def GAL_COLUMNAS(self):
+        return max(self.GAL_MIN_COLS,
+                   min(self.GAL_MAX_COLS,
+                       int(self._user_state.get("gal_columnas", 3))))
+
+    @property
+    def gal_tamano(self):
+        """Tamaño de cada miniatura: el ancho disponible repartido entre
+        las columnas que haya elegido el usuario. Así siempre llenan la
+        ventana justo, sin huecos ni recortes."""
+        disponible = max(self._galeria_wrap.winfo_width(),
+                         self._galeria.winfo_width(), 640)
+        ancho = max(150, int(disponible // self.GAL_COLUMNAS)
+                    - self.GAL_MARGEN)
+        return ancho, int(ancho * self.GAL_PROPORCION)
+
+    def _gal_zoom(self, delta):
+        """A− / A+ en la vista de espectros: más grandes (menos por
+        fila) o más pequeñas (más por fila)."""
+        cols = self.GAL_COLUMNAS - delta      # A+ = menos columnas
+        cols = max(self.GAL_MIN_COLS, min(self.GAL_MAX_COLS, cols))
+        if cols == self.GAL_COLUMNAS:
+            return
+        self._user_state["gal_columnas"] = cols
+        save_user_state({"gal_columnas": cols})
+        self._refresh_gallery()
+        ancho = self.gal_tamano[0]
+        self.status.set(f"Espectros: {cols} por fila ({ancho} px)")
+
+    def _cambiar_vista(self):
+        """Cambia entre la lista y la galería de espectros."""
+        galeria = self.view_var.get() == "espectros"
+        if galeria:
+            self._lista_wrap.pack_forget()
+            self._galeria_wrap.pack(fill=tk.BOTH, expand=True, padx=8,
+                                    pady=4, before=self._player_row)
+            self._refresh_gallery()
+            self._gal_pintar_seleccion()   # lo marcado en la lista sigue marcado
+        else:
+            self._galeria_wrap.pack_forget()
+            self._lista_wrap.pack(fill=tk.BOTH, expand=True, padx=8,
+                                  pady=4, before=self._player_row)
+
+    def _filas_visibles(self):
+        """Los iids que la lista está enseñando ahora, en su orden."""
+        return [i for i in self.tree.get_children("") if i in self.rows_by_iid]
+
+    def _refresh_gallery(self, mas=False):
+        if self.view_var.get() != "espectros":
+            return
+        self.update_idletasks()      # para medir el ancho de verdad
+        if not mas:
+            self._gal_gen += 1
+            self._gal_mostradas = 0
+            for hijo in self._galeria.winfo_children():
+                hijo.destroy()
+            self._gal_celdas.clear()
+            self._gal_imgs.clear()
+            self._gal_huecos.clear()
+        gen = self._gal_gen
+        visibles = self._filas_visibles()
+        desde = self._gal_mostradas
+        hasta = min(len(visibles), desde + self.GAL_PAGINA)
+        if desde == 0 and not visibles:
+            ttk.Label(self._galeria, padding=20, foreground="#888",
+                      text="No hay canciones con los filtros actuales.").grid()
+            return
+        for pos in range(desde, hasta):
+            self._crear_celda(visibles[pos], pos)
+        self._gal_mostradas = hasta
+        self._pie_galeria(len(visibles))
+        pendientes = list(visibles[desde:hasta])
+        tamano = self.gal_tamano
+        for n in range(self.GAL_HILOS):
+            threading.Thread(target=self._gal_worker,
+                             args=(gen, pendientes[n::self.GAL_HILOS],
+                                   tamano),
+                             daemon=True, name=f"thumbs{n}").start()
+
+    #: etiqueta corta de cada veredicto para las fichas
+    GAL_ETIQUETAS = {"OK": "✅ OK", "LOSSLESS": "💠 LOSSLESS",
+                     "FAKE": "❌ FAKE", "ERROR": "⛔ ERROR"}
+
+    def _gal_color(self, row) -> str:
+        """El color del borde: verde si está bien, rojo si es FAKE,
+        ámbar si hay que mirarla, gris si no se ha analizado."""
+        bucket = row_bucket(row)
+        if bucket == "listas":
+            return self.colors.get("verdict_OK", "#0a7f2e")
+        if bucket == "fakes":
+            return self.colors.get("verdict_FAKE", "#b0261f")
+        if bucket in ("a_revisar", "sustituidas"):
+            return self.colors.get("folder_pend", "#c9890a")
+        if bucket == "errores":
+            return self.colors.get("verdict_ERROR", "#666666")
+        return "#777777"
+
+    def _crear_celda(self, iid, pos):
+        """Una ficha: espectro, nombre, veredicto y datos técnicos.
+
+        El borde va del color del veredicto para que de un vistazo se
+        vea qué está bien y qué no, sin leer nada. Todo en widgets
+        clásicos (tk, no ttk) para poder pintarles el fondo: la
+        selección de la galería es la MISMA que la de la lista."""
+        row = self.rows_by_iid.get(iid)
+        if row is None:
+            return
+        fondo = self.colors.get("tree_bg", "#ffffff")
+        letra = self.colors.get("tree_fg", "#000000")
+        color = self._gal_color(row)
+        celda = tk.Frame(self._galeria, padx=4, pady=4, bg=fondo,
+                         highlightthickness=3, highlightbackground=color,
+                         highlightcolor=color)
+        celda.grid(row=pos // self.GAL_COLUMNAS,
+                   column=pos % self.GAL_COLUMNAS, padx=6, pady=6,
+                   sticky="nsew")
+        ancho, alto = self.gal_tamano
+        hueco = tk.PhotoImage(width=ancho, height=alto)   # reserva el sitio
+        self._gal_huecos.append(hueco)
+        img = tk.Label(celda, text="calculando…", image=hueco,
+                       compound="center", bg=fondo, fg="#888")
+        img.pack()
+
+        nombre = row["name"]
+        corte_nombre = max(18, ancho // 8)
+        lbl = tk.Label(celda, anchor="w", bg=fondo, fg=letra,
+                       wraplength=ancho,
+                       text=(nombre[:corte_nombre] + "…")
+                            if len(nombre) > corte_nombre + 1 else nombre)
+        lbl.pack(anchor="w", fill=tk.X)
+
+        verdict = row.get("verdict") or ""
+        corte = row.get("cutoff_hz")
+        etiqueta = self.GAL_ETIQUETAS.get(verdict, "❓ sin analizar")
+        if row.get("slsk_status", "").startswith("✓"):
+            etiqueta = "⬇ sustituida"
+        info = tk.Label(celda, anchor="w", bg=fondo, fg=color,
+                        font=("TkDefaultFont", 12, "bold"),
+                        text=etiqueta + (f"   ·   corte {int(corte)} Hz"
+                                         if corte else ""))
+        info.pack(anchor="w", fill=tk.X)
+
+        datos = " · ".join(x for x in (
+            (row.get("codec") or "").upper() or None,
+            f"{row['bitrate_kbps']} kbps" if row.get("bitrate_kbps") else None,
+            self._fmt_dur(row.get("duration_s")) if row.get("duration_s")
+            else None,
+            f"{row['bpm']:.0f} BPM" if row.get("bpm") else None,
+        ) if x)
+        tec = tk.Label(celda, anchor="w", bg=fondo, fg="#8a8a8a",
+                       font=("TkDefaultFont", 11), text=datos)
+        tec.pack(anchor="w", fill=tk.X)
+
+        for w in (celda, img, lbl, info, tec):
+            w.bind("<Button-1>", lambda _e, i=iid: self._gal_click(i))
+            w.bind("<Command-Button-1>",
+                   lambda _e, i=iid: self._gal_click(i, agregar=True))
+            w.bind("<Shift-Button-1>",
+                   lambda _e, i=iid: self._gal_click(i, rango=True))
+            w.bind("<Double-1>", lambda _e, i=iid: self._gal_abrir(i))
+        self._gal_celdas[iid] = (celda, img, [lbl, info, tec])
+        self._gal_marcar(iid)
+
+    def _pie_galeria(self, total):
+        if getattr(self, "_gal_pie", None) is not None:
+            try:
+                self._gal_pie.destroy()
+            except Exception:
+                pass
+            self._gal_pie = None
+        if self._gal_mostradas >= total:
+            return
+        self._gal_pie = ttk.Frame(self._galeria, padding=8)
+        self._gal_pie.grid(row=(self._gal_mostradas // self.GAL_COLUMNAS) + 1,
+                           column=0, columnspan=self.GAL_COLUMNAS)
+        ttk.Button(self._gal_pie,
+                   text=f"Ver más ({total - self._gal_mostradas} restantes)",
+                   command=lambda: self._refresh_gallery(mas=True)).pack()
+
+    def _gal_click(self, iid, agregar=False, rango=False):
+        """Clic normal = seleccionar solo esa. ⌘+clic = añadir o quitar.
+        ⇧+clic = desde la última hasta esta."""
+        if not self.tree.exists(iid):
+            return
+        if agregar:
+            if iid in self.tree.selection():
+                self.tree.selection_remove(iid)
+            else:
+                self.tree.selection_add(iid)
+        elif rango and getattr(self, "_gal_ancla", None):
+            visibles = self._filas_visibles()
+            try:
+                a, b = visibles.index(self._gal_ancla), visibles.index(iid)
+            except ValueError:
+                self.tree.selection_set(iid)
+            else:
+                lo, hi = sorted((a, b))
+                self.tree.selection_set(visibles[lo:hi + 1])
+        else:
+            self.tree.selection_set(iid)
+        if not rango:
+            self._gal_ancla = iid
+        self.tree.see(iid)
+        self._gal_pintar_seleccion()
+
+    def _gal_marcar(self, iid):
+        """Pinta una celda según esté o no seleccionada en la lista."""
+        datos = self._gal_celdas.get(iid)
+        if not datos:
+            return
+        celda, img, etiquetas = datos
+        row = self.rows_by_iid.get(iid) or {}
+        elegida = iid in self.tree.selection()
+        fondo = (self.colors.get("tree_selected_bg", "#3874d4") if elegida
+                 else self.colors.get("tree_bg", "#ffffff"))
+        # El borde sigue diciendo el veredicto aunque esté seleccionada;
+        # lo que cambia es el fondo.
+        borde = "#ffffff" if elegida else self._gal_color(row)
+        try:
+            celda.configure(bg=fondo, highlightbackground=borde,
+                            highlightcolor=borde)
+            img.configure(bg=fondo)
+            for e in etiquetas:
+                e.configure(bg=fondo)
+            etiquetas[0].configure(
+                fg=self.colors.get("tree_selected_fg", "#ffffff") if elegida
+                else self.colors.get("tree_fg", "#000000"))
+            etiquetas[1].configure(
+                fg="#ffffff" if elegida else self._gal_color(row))
+            etiquetas[2].configure(fg="#dddddd" if elegida else "#8a8a8a")
+        except (tk.TclError, IndexError):
+            pass
+
+    def _gal_pintar_seleccion(self):
+        for iid in list(self._gal_celdas):
+            self._gal_marcar(iid)
+
+    def _gal_abrir(self, iid):
+        self._gal_click(iid)
+        self.on_show_spectrum()
+
+    def _gal_worker(self, gen, iids, tamano):
+        for iid in iids:
+            if gen != self._gal_gen:
+                return
+            row = self.rows_by_iid.get(iid)
+            if not row:
+                continue
+            curva = spectrum_curve(row["path"])
+            if curva is None:
+                self._marshal(self._gal_fallo, gen, iid)
+                continue
+            try:
+                png = spectrum_png(curva[0], curva[1], row.get("cutoff_hz"),
+                                   ancho=tamano[0], alto=tamano[1])
+            except Exception as e:
+                log.debug("dibujando %s: %s", row.get("name"), e)
+                self._marshal(self._gal_fallo, gen, iid)
+                continue
+            self._marshal(self._gal_pintar, gen, iid, png)
+
+    def _gal_pintar(self, gen, iid, png):
+        if gen != self._gal_gen or iid not in self._gal_celdas:
+            return
+        celda, img, _etiquetas = self._gal_celdas[iid]
+        try:
+            foto = tk.PhotoImage(data=base64.b64encode(png))
+        except tk.TclError:
+            return
+        self._gal_imgs[iid] = foto       # sin esta referencia, desaparece
+        try:
+            img.configure(image=foto, text="", compound="center")
+        except tk.TclError:
+            pass
+
+    def _gal_fallo(self, gen, iid):
+        if gen != self._gal_gen or iid not in self._gal_celdas:
+            return
+        try:
+            self._gal_celdas[iid][1].configure(text="sin espectro")
+        except tk.TclError:
+            pass
+
+    def _menu_biblioteca(self):
+        """Lo que no cabe en la fila. Un sitio fijo al que añadir
+        acciones sin que la barra reviente."""
+        m = tk.Menu(self, tearoff=0)
+        m.add_command(label="☰ Columnas de esta tabla…",
+                      command=lambda: self.on_configure_columns("biblio"))
+        m.add_command(label="🎨 Colores…",
+                      command=self.on_colors_config)
+        m.add_separator()
+        m.add_command(label="🔎 Analizar todas", command=self.on_analyze_all)
+        m.add_command(label="🔄 Re-analizar lo seleccionado",
+                      command=self.on_reanalyze)
+        m.add_command(label="✅ Dar por buenas las sustituidas",
+                      command=self.on_mark_verified)
+        m.add_command(label="❌ Sacar de Sustituidas las que siguen mal",
+                      command=self.on_unmark_substituted)
+        m.add_separator()
+        m.add_command(label="🧹 Limpiar duplicados…",
+                      command=self.on_find_duplicates)
+        m.add_command(label="🗑 Vaciar archivo/ (liberar espacio)…",
+                      command=self.on_purge_archive)
+        m.add_command(label="📊 Calcular estadísticas",
+                      command=self.on_compute_stats)
+        try:
+            x = self._mas_btn.winfo_rootx()
+            y = self._mas_btn.winfo_rooty() + self._mas_btn.winfo_height()
+            m.tk_popup(x, y)
+        finally:
+            m.grab_release()
 
     def _reflow_chips(self, event=None):
         """Con los contadores puestos, los chips piden más ancho del que
@@ -6472,12 +8295,31 @@ class MacetaApp(tk.Tk):
             pass
 
     def _apply_folder_tree_colors(self):
+        """El panel de carpetas tiene su propio estilo de Treeview: si
+        compartiera el de la tabla no se le podría dar otro fondo ni otro
+        color de letra, que es justo lo que se pide desde el Mac de
+        pruebas."""
         t = getattr(self, "folder_tree", None)
         if t is None:
             return
         c = self.colors
+        try:
+            estilo = ttk.Style(self)
+            estilo.configure("Carpetas.Treeview",
+                             background=c.get("folder_bg", "#ffffff"),
+                             fieldbackground=c.get("folder_bg", "#ffffff"),
+                             foreground=c.get("folder_fg", "#000000"))
+            estilo.map("Carpetas.Treeview",
+                       background=[("selected",
+                                    c.get("folder_sel_bg", "#3874d4"))],
+                       foreground=[("selected",
+                                    c.get("folder_sel_fg", "#ffffff"))])
+            t.configure(style="Carpetas.Treeview")
+        except tk.TclError:
+            pass
         t.tag_configure("hasfake",
                         foreground=c.get("folder_hasfake", "#d04a3f"))
+        t.tag_configure("pend", foreground=c.get("folder_pend", "#c9890a"))
         t.tag_configure("clean", foreground=c.get("folder_clean", "#1a7f37"))
 
     def _apply_search_tree_colors(self):
@@ -6524,6 +8366,14 @@ class MacetaApp(tk.Tk):
                       foreground=[("selected", c["tree_selected_fg"])])
         except Exception:
             pass
+        for w, clave in ((getattr(self, "_health_ok", None), "verdict_OK"),
+                         (getattr(self, "_health_fake", None),
+                          "verdict_FAKE")):
+            if w is not None:
+                try:
+                    w.configure(bg=c[clave], fg="#ffffff")
+                except tk.TclError:
+                    pass
         self._apply_search_tree_colors()
         self._apply_folder_tree_colors()
         # Tags de veredicto en el tree principal
@@ -6574,19 +8424,144 @@ class MacetaApp(tk.Tk):
         except Exception:
             pass
 
+    def tabla_de(self, clave):
+        """El Treeview de una clave, o None si esa pestaña no existe."""
+        getter = self._column_trees.get(clave)
+        try:
+            return getter() if getter else None
+        except Exception:
+            return None
+
+    def columnas_de(self, clave) -> list:
+        """[(columna, nombre, visible)] de una tabla, en su orden actual."""
+        tree = self.tabla_de(clave)
+        if tree is None:
+            return []
+        todas = list(tree.cget("columns"))
+        guardadas = [c for c in
+                     (self._user_state.get("column_order") or {}).get(clave, [])
+                     if c in todas]
+        vistas = guardadas or todas
+        ocultas = [c for c in todas if c not in vistas]
+        nombres = {}
+        for c in todas:
+            try:
+                nombres[c] = tree.heading(c, "text") or c
+            except tk.TclError:
+                nombres[c] = c
+        return ([(c, nombres[c], True) for c in vistas]
+                + [(c, nombres[c], False) for c in ocultas])
+
+    def aplicar_columnas(self, clave, elegidas):
+        """Guarda qué columnas se ven en esa tabla y repinta."""
+        orden = dict(self._user_state.get("column_order") or {})
+        orden[clave] = list(elegidas)
+        self._user_state["column_order"] = orden
+        save_user_state({"column_order": orden})
+        self._pintar_columnas(clave)
+        self.status.set(f"{self.TABLAS.get(clave, clave)}: "
+                        f"{len(elegidas)} columnas visibles")
+
+    def _pintar_columnas(self, clave):
+        tree = self.tabla_de(clave)
+        if tree is None:
+            return
+        if clave == "biblio":
+            self._apply_compact_cols()
+            return
+        guardadas = (self._user_state.get("column_order") or {}).get(clave)
+        todas = list(tree.cget("columns"))
+        visibles = [c for c in (guardadas or todas) if c in todas] or todas
+        try:
+            tree.configure(displaycolumns=visibles)
+        except tk.TclError:
+            pass
+
+    def _restore_columns(self):
+        """Al arrancar, deja cada tabla con las columnas que elegiste."""
+        for clave in self.TABLAS:
+            if (self._user_state.get("column_order") or {}).get(clave):
+                self._pintar_columnas(clave)
+
+    def on_purge_archive(self, informar=None):
+        """Enseña qué hay acumulado en archivo/ y deja tirar lo que
+        ya no aporta. Lo llaman el menú Biblioteca y Opciones."""
+        decir = informar or (lambda t, ok=True: self.status.set(t))
+        decir("Mirando qué hay en archivo/…")
+        self.update_idletasks()
+        plan = plan_purge_archive()
+        gb = lambda n: f"{n / 1024 ** 3:.2f} GB"
+        if not plan["total"]:
+            decir("archivo/ está vacío.", ok=False)
+            return
+        redun = len(plan["redundantes"])
+        resumen = (
+            f"archivo/ ocupa {gb(plan['total_bytes'])} "
+            f"en {plan['total']} ficheros:\n\n"
+            f"  · {redun} que ya no aportan "
+            f"({gb(plan['bytes']['redundantes'])})\n"
+            f"     copias repetidas y originales cuya canción ya tienes\n"
+            f"  · {len(plan['malas'])} de baja calidad "
+            f"({gb(plan['bytes']['malas'])})\n"
+            f"  · {len(plan['buenas'])} buenas sin duplicar "
+            f"({gb(plan['bytes']['buenas'])})\n"
+            f"     estas son las que «🧹 Limpiar archivo» devolvería\n\n"
+            f"Todo va a la PAPELERA, no se borra: recuperas el espacio "
+            f"al vaciarla.")
+        if redun:
+            objetivo, que = plan["redundantes"], "que ya no aportan"
+            pregunta = f"\n\n¿Tirar las {redun} que ya no aportan?"
+        elif plan["malas"]:
+            objetivo, que = plan["malas"], "de baja calidad"
+            pregunta = ("\n\nNo hay nada redundante. ¿Tirar igualmente "
+                        "las de baja calidad?")
+        else:
+            messagebox.showinfo("Maceta", resumen + "\n\nTodo lo que hay "
+                                "es bueno y sin duplicar: no toco nada.")
+            decir("archivo/: nada que tirar sin perder algo.", ok=False)
+            return
+        if not messagebox.askyesno("Maceta", resumen + pregunta):
+            return
+        n, liberado = purge_archive(objetivo)
+        audit("borrado", modo="manual",
+              detalle=f"vaciado de archivo/: {n} {que}, {gb(liberado)}")
+        decir(f"✓ {n} fichero(s) {que} a la papelera ({gb(liberado)}). "
+              f"Vacía la papelera para recuperar el espacio.")
+        self.status.set(f"archivo/: {n} a la papelera ({gb(liberado)})")
+        self._update_disk_space()
+
+    def on_configure_columns(self, clave="biblio"):
+        ColumnsDialog(self, clave)
+
+    @staticmethod
+    def columnas_visibles(elegidas, compacto, todas) -> list:
+        """Qué columnas se ven y en qué orden.
+
+        `elegidas` es lo que haya configurado el usuario (vacío = todas,
+        en el orden de serie). «Compacto» manda sobre eso para el trío
+        Formato/Bitrate/SR, que es justo lo que resume la celda `tec`."""
+        orden = [c for c in (elegidas or todas) if c in todas]
+        if not orden:
+            orden = list(todas)
+        if compacto:
+            return [c for c in orden if c not in ("codec", "bitrate", "sr")]
+        return [c for c in orden if c != "tec"]
+
     def _apply_compact_cols(self):
         """Compacto: una celda `● 320` en vez de Formato+Bitrate+SR."""
         compacto = bool(self.compact_cols_var.get())
-        cols = list(self.tree.cget("columns"))
-        if compacto:
-            visibles = [c for c in cols if c not in ("codec", "bitrate", "sr")]
-        else:
-            visibles = [c for c in cols if c != "tec"]
+        guardadas = (self._user_state.get("column_order") or {}).get(
+            "biblio", [])
+        visibles = self.columnas_visibles(
+            guardadas, compacto, list(self.tree.cget("columns")))
         try:
             self.tree.configure(displaycolumns=visibles)
         except Exception:
             pass
+        self._user_state["compact_cols"] = compacto
         save_user_state({"compact_cols": compacto})
+
+
 
     def _sort_by(self, col):
         rows = [(self.tree.set(iid, col), iid) for iid in self.tree.get_children("")]
@@ -6674,14 +8649,160 @@ class MacetaApp(tk.Tk):
         self._schedule_filter_refresh()
         self._schedule_folder_refresh()
 
+    DOWNLOADS_LABEL = "⬇ Descargas"
+
+    WISHLIST_FILTER = "::wishlist"
+
+    def _wishlist_download_paths(self) -> set:
+        """Rutas que bajó la Wishlist, para distinguirlas del resto."""
+        return {str(Path(it["path"])) for it in getattr(self, "wishlist", [])
+                if it.get("path")}
+
+    def _load_download_rows(self):
+        """Mete en Biblioteca lo que hay en downloads/ como filas normales.
+
+        Son canciones de verdad (lo que bajó la Wishlist, o lo suelto que
+        hayas pedido): cuentan en los chips, se analizan y se reproducen
+        igual que el resto. Lo a medio bajar (.incomplete) no entra."""
+        if not DOWNLOADS_DIR.exists():
+            return
+        threading.Thread(target=self._download_rows_worker,
+                         args=(self._wishlist_download_paths(),),
+                         daemon=True, name="dl-rows").start()
+
+    @staticmethod
+    def motivo_de_la_descarga(ruta, link, descartada) -> str:
+        """Por qué este fichero sigue en downloads/.
+
+        Es la pregunta que llega desde el Mac de pruebas: «¿por qué están
+        ahí? no debería haber nada». Están porque la descarga no acabó
+        colocándose: o no coincidía, o era para una canción que todavía
+        tienes que mirar, o la pediste a mano."""
+        if descartada:
+            return (f"🚫 descartada para «{link['original_name']}»"
+                    if link else "🚫 descartada")
+        if link:
+            return f"⬇ bajada para «{link['original_name']}» — sin colocar"
+        return "⬇ suelta (búsqueda manual): colócala o tírala"
+
+    def _download_rows_worker(self, de_wishlist=frozenset()):
+        filas = []
+        enlaces = load_download_links()
+        try:
+            for ruta in sorted(DOWNLOADS_DIR.rglob("*")):
+                if not ruta.is_file():
+                    continue
+                if ruta.suffix.lower() not in SUPPORTED_EXTS:
+                    continue
+                if ".incomplete" in ruta.parts:
+                    continue
+                fila = scan_row(str(ruta))
+                if self.use_index_var.get():
+                    hydrate_from_index(fila)
+                fila["es_descarga"] = True
+                fila["de_wishlist"] = str(ruta) in de_wishlist
+                link = enlaces.get(ruta.name.lower())
+                firma = candidate_sig({"filename": ruta.name,
+                                       "size": ruta.stat().st_size})
+                descartada = bool(
+                    link and firma in rejects_for(link["original_path"]))
+                fila["descartada"] = descartada
+                fila["slsk_status"] = self.motivo_de_la_descarga(
+                    ruta, link, descartada)
+                filas.append(fila)
+        except Exception:
+            log.exception("scan de descargas para Biblioteca")
+            return
+        self._marshal(self._insert_download_rows, filas)
+
+    def _insert_download_rows(self, filas):
+        for iid in [i for i in list(self.rows_by_iid)
+                    if str(i).startswith("dl:")]:
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+            self.rows_by_iid.pop(iid, None)
+        for fila in filas:
+            iid = "dl:" + hashlib.md5(
+                fila["path"].encode("utf-8")).hexdigest()[:12]
+            if self.tree.exists(iid):
+                continue
+            tag = fila["verdict"] if fila["verdict"] else "PENDING"
+            self.tree.insert("", tk.END, iid=iid, text=fila["name"],
+                             values=self._row_values(fila), tags=(tag,))
+            self.rows_by_iid[iid] = fila
+        self._schedule_filter_refresh()
+        self._schedule_folder_refresh(rebuild=True)
+
     def _scan_done(self, n, cached=0):
         self.progress.set(0)
+        self._load_download_rows()
         self._wish_sync_review_rows()
         self._restore_queue()
         self.status.set(
             f"{n} archivos listados" + (f" · {cached} ya analizados (índice)" if cached else "") + " — selecciona y pulsa Analizar "
             "(Cmd/Ctrl+A para todas)"
         )
+        self._avisar_analisis_de_otros_ajustes(cached)
+
+    def _avisar_analisis_de_otros_ajustes(self, cached):
+        """Si la biblioteca sale «sin analizar» pero el índice tiene
+        miles de análisis hechos con otros ajustes, decirlo y ofrecer
+        volver atrás. Es exactamente lo que pasa al tocar la
+        sensibilidad del corte: no se pierde nada, deja de encajar."""
+        huerfanos, clave = index_analisis_de_otros_ajustes()
+        if cached or huerfanos < 10 or not clave:
+            return
+        cut_db, secs = clave
+        if getattr(self, "_aviso_ajustes_bar", None):
+            try:
+                self._aviso_ajustes_bar.destroy()
+            except Exception:
+                pass
+        barra = tk.Frame(self, padx=8, pady=5, bg="#8a5a00")
+        barra.pack(fill=tk.X, side=tk.TOP, before=self.notebook)
+        tk.Label(barra, bg="#8a5a00", fg="white", justify="left",
+                 font=("TkDefaultFont", 12, "bold"),
+                 text=(f"⚠  Tienes {huerfanos} canciones analizadas con "
+                       f"otros ajustes (corte {cut_db} dB, {int(secs)} s). "
+                       f"Ahora usas {CUTOFF_THRESHOLD_DB} dB / "
+                       f"{int(ANALYSIS_MAX_SECONDS)} s, así que salen como "
+                       f"«sin analizar».")).pack(side=tk.LEFT)
+        tk.Button(barra, text=f"Volver a {cut_db} dB",
+                  command=lambda: self._volver_a_ajustes(cut_db, secs)
+                  ).pack(side=tk.LEFT, padx=10)
+        cerrar = tk.Label(barra, text="✕", bg="#8a5a00", fg="white",
+                          cursor="pointinghand",
+                          font=("TkDefaultFont", 12, "bold"))
+        cerrar.pack(side=tk.RIGHT)
+        cerrar.bind("<Button-1>", lambda _e: barra.destroy())
+        self._aviso_ajustes_bar = barra
+        log.info("%d análisis guardados con cut_db=%s secs=%s (ahora %s/%s)",
+                 huerfanos, cut_db, secs, CUTOFF_THRESHOLD_DB,
+                 ANALYSIS_MAX_SECONDS)
+
+    def _volver_a_ajustes(self, cut_db, secs):
+        """Devuelve los ajustes de análisis a los que tenía el grueso del
+        índice y re-escanea: el análisis vuelve a encajar al instante."""
+        self.cutoff_threshold_db.set(float(cut_db))
+        self.analysis_max_seconds.set(int(secs))
+        if int(secs) == 30:
+            self.scan_mode_var.set("rapido")
+        elif self.scan_mode_var.get() == "rapido":
+            self.scan_mode_var.set("completo")
+        self._save_current_state()
+        apply_tunables()
+        if getattr(self, "_aviso_ajustes_bar", None):
+            try:
+                self._aviso_ajustes_bar.destroy()
+            except Exception:
+                pass
+            self._aviso_ajustes_bar = None
+        audit("ajustes", modo="manual",
+              detalle=f"vuelta al corte {cut_db} dB / {int(secs)} s para "
+                      f"recuperar el análisis guardado")
+        self.status.set(f"Ajustes de análisis de vuelta a {cut_db} dB — "
+                        f"re-escaneando para recuperar el análisis…")
+        self.on_rescan_folder()
 
     def _row_values(self, row):
         dash = "—"
@@ -6900,7 +9021,82 @@ class MacetaApp(tk.Tk):
 
     # ---------- Poller de actividad Soulseek ----------
 
+    SLSKD_WATCH_MS = 90_000        # cada cuánto se mira el enlace
+    SLSKD_FALLOS_PARA_REINICIAR = 2   # avisos seguidos antes de reiniciar
+
+    def _start_slskd_watchdog(self):
+        """Vigila que slskd siga enganchado a Soulseek.
+
+        El 29-nov se quedó «Disconnecting» a las 6:51 y siguió así seis
+        horas: todas las búsquedas fallaban y Maceta solo lo miraba al
+        arrancar. Ahora se comprueba cada minuto y medio y se arregla
+        solo: primero el reconnect, y si no, reiniciando slskd."""
+        self._slskd_fallos = 0
+        self.after(self.SLSKD_WATCH_MS, self._slskd_watch_tick)
+
+    def _slskd_watch_tick(self):
+        cfg = load_config()
+        url = (cfg.get("slskd_url") or "").strip()
+        key = (cfg.get("slskd_api_key") or "").strip()
+        if url and key:
+            threading.Thread(target=self._slskd_watch_worker,
+                             args=(cfg, url, key), daemon=True,
+                             name="slskd-watch").start()
+        self.after(self.SLSKD_WATCH_MS, self._slskd_watch_tick)
+
+    def _slskd_watch_worker(self, cfg, url, key):
+        if not _slskd_alive(url, key):
+            return                      # ya se queja quien lo necesite
+        if _slskd_logged_in(url, key):
+            if self._slskd_fallos:
+                self._slskd_fallos = 0
+                self._marshal(self.status.set, "slskd conectado otra vez")
+            return
+        self._slskd_fallos += 1
+        estado = _slskd_server_state(url, key)
+        log.warning("slskd sin conectar a Soulseek (estado=%s, aviso %d)",
+                    estado, self._slskd_fallos)
+        self._marshal(
+            self.status.set,
+            f"⚠ slskd sin conexión a Soulseek ({estado}) — reconectando…")
+        motivo = _slskd_reconnect(url, key)
+        if _wait_for(lambda: _slskd_logged_in(url, key),
+                     SLSKD_RECONNECT_TIMEOUT_S):
+            self._slskd_fallos = 0
+            audit("slskd", modo="auto",
+                  detalle=f"reconectado tras quedarse en {estado}")
+            self._marshal(self.status.set, "✓ slskd reconectado a Soulseek")
+            return
+        if self._slskd_fallos < self.SLSKD_FALLOS_PARA_REINICIAR:
+            return
+        binario = (cfg.get("slskd_binary") or "").strip()
+        if not binario:
+            return
+        self._marshal(self.status.set,
+                      "slskd colgado — reiniciándolo…")
+        audit("slskd", modo="auto",
+              detalle=f"colgado en {estado} ({motivo or 'sin reconexión'}): "
+                      f"se reinicia el proceso")
+        if (restart_slskd(binario)
+                and _wait_for(lambda: _slskd_alive(url, key),
+                              SLSKD_STARTUP_TIMEOUT_S)
+                and _wait_for(lambda: _slskd_logged_in(url, key),
+                              SLSKD_RECONNECT_TIMEOUT_S)):
+            self._slskd_fallos = 0
+            audit("slskd", modo="auto", detalle="reiniciado y conectado")
+            self._marshal(self.status.set,
+                          "✓ slskd reiniciado y conectado a Soulseek")
+        else:
+            audit("error", modo="auto",
+                  detalle=f"slskd sigue sin conectar tras reiniciarlo "
+                          f"({motivo or estado})")
+            self._marshal(
+                self.status.set,
+                "⛔ slskd no consigue conectar con Soulseek"
+                + (f" — {motivo}" if motivo else ""))
+
     def _start_activity_poller(self):
+        self._start_slskd_watchdog()
         self._activity_search_iids = {}  # search_id -> tree iid en search_tree
         self._activity_dl_iids = {}      # (username, dl_id) -> tree iid en dl_tree
         self._activity_search_vals = {}  # iid -> last rendered tuple
@@ -7221,6 +9417,7 @@ class MacetaApp(tk.Tk):
                     self.search_tree.delete(iid)
 
         current_keys = set()
+        planos = []          # (usuario, fichero, id, estado, %) de cada una
         for user_group in downloads:
             username = user_group.get("username", "?")
             for directory in (user_group.get("directories") or []):
@@ -7238,10 +9435,19 @@ class MacetaApp(tk.Tk):
                     size = f.get("size") or 0
                     size_mb = f"{size/1024/1024:.1f} MB" if size else "?"
                     remote_fn_lc = (f.get("filename") or "").lower()
+                    planos.append((username, f.get("filename") or "",
+                                   dl_id, str(f.get("state", "")), pct))
                     n = self._dl_num.get((username, remote_fn_lc), "")
+                    intento = self._dl_try.get((username, remote_fn_lc), 0)
                     place = f.get("placeInQueue")
                     place_str = "" if place in (None, 0) else str(place)
-                    vals = (f"#{n}" if n else "", name, username,
+                    # El «·3» explica por qué la misma canción sale
+                    # varias veces: es la escalada tras un FAKE, no un
+                    # duplicado.
+                    etiqueta = f"#{n}" if n else ""
+                    if etiqueta and intento > 1:
+                        etiqueta += f" ·{intento}"
+                    vals = (etiqueta, name, username,
                             str(f.get("state", "")),
                             place_str,
                             f"{pct:.0f}%", size_mb)
@@ -7257,6 +9463,7 @@ class MacetaApp(tk.Tk):
                         )
                         self._activity_dl_iids[key] = iid
                         self._activity_dl_vals[iid] = vals
+        self._soltar_atascadas(planos)
         if self.show_all_dl_var.get():
             current_keys |= self._render_missing_downloads(searches)
         for key in list(self._activity_dl_iids.keys()):
@@ -7268,6 +9475,76 @@ class MacetaApp(tk.Tk):
         if self.search_tree.selection():
             self._highlight_related()
         self._update_activity_stats(searches, downloads)
+
+    #: Estados de slskd en los que la descarga todavía no ha empezado
+    _WAITING_STATES = ("Queued", "Initializing", "Requested")
+
+    def descargas_atascadas(self, planos, ahora) -> list:
+        """Las que llevan demasiado tiempo en cola sin avanzar un byte.
+
+        Un peer puede tenerte en su cola para siempre. Pasados
+        `stall_minutes` se da por perdida y se prueba otra versión, que
+        es lo que haría cualquiera a mano. Si el % sube, el contador se
+        pone a cero: lenta no es lo mismo que parada."""
+        minutos = int(self._num(self.stall_minutes_var, 10))
+        if minutos <= 0:
+            return []
+        limite = minutos * 60
+        atascadas, vistas = [], set()
+        for username, filename, dl_id, estado, pct in planos:
+            clave = (username, dl_id)
+            vistas.add(clave)
+            esperando = (any(e in estado for e in self._WAITING_STATES)
+                         and "Completed" not in estado)
+            if not esperando:
+                self._dl_stall.pop(clave, None)
+                continue
+            previo = self._dl_stall.get(clave)
+            if previo is None or pct > previo[1]:
+                self._dl_stall[clave] = (ahora, pct)
+                continue
+            if ahora - previo[0] >= limite:
+                atascadas.append((username, filename, dl_id, minutos))
+                self._dl_stall.pop(clave, None)
+        for clave in list(self._dl_stall):
+            if clave not in vistas:
+                self._dl_stall.pop(clave, None)
+        return atascadas
+
+    def _soltar_atascadas(self, planos):
+        """Cancela lo que lleva parado demasiado y prueba otra versión."""
+        atascadas = self.descargas_atascadas(planos, time.time())
+        if not atascadas:
+            return
+        client = self._slsk_client()
+        for username, filename, dl_id, minutos in atascadas:
+            nombre = filename.replace("\\", "/").rsplit("/", 1)[-1]
+            log.info("descarga atascada: %s de %s, %d min sin avanzar",
+                     nombre, username, minutos)
+            audit("error", modo="auto", peer=username, fichero=filename,
+                  detalle=f"{minutos} min en cola sin avanzar: cancelada, "
+                          f"se prueba otra versión")
+            if client is not None:
+                try:
+                    client.cancel_download(username, dl_id, remove=True)
+                except Exception as e:
+                    log.warning("no se pudo cancelar la atascada: %s", e)
+            iid = self.pending_dl_links.get((username, filename.lower()))
+            if not iid:
+                continue
+            self._set_slsk_status(
+                iid, f"⏱ {minutos} min en cola — probando otra versión")
+            row = self.rows_by_iid.get(iid)
+            if row is None:
+                continue
+            threading.Thread(
+                target=self._escalar_o_soltar, daemon=True,
+                args=(iid, row, f"{minutos} min en cola sin avanzar"),
+                name="stall").start()
+
+    def _escalar_o_soltar(self, iid, row, motivo):
+        if not self._escalate_fake(iid, row, motivo):
+            self._marshal(self._release_active, iid)
 
     def _render_missing_downloads(self, searches) -> set:
         """Añade una fila por cada búsqueda que no llegó a descargar nada,
@@ -7470,6 +9747,22 @@ class MacetaApp(tk.Tk):
                        "✓ MP3 320 (convertido)")
             self.after(0, self._release_active, orig_iid)
 
+    def _descartar_descarga(self, row, local_path, motivo):
+        """Apunta que esta versión no vale para esta canción.
+
+        Es lo que evita volver a bajar justo lo que acabas de rechazar:
+        la próxima búsqueda la salta, hoy y dentro de un mes."""
+        if not row or not row.get("path"):
+            return
+        try:
+            tam = os.path.getsize(local_path)
+        except OSError:
+            tam = 0
+        reject_candidate(row["path"],
+                         {"filename": str(local_path), "size": tam}, motivo)
+        audit("descartada", cancion=row["path"], modo="auto",
+              detalle=motivo, fichero=Path(str(local_path)).name)
+
     def _verify_and_substitute(self, orig_iid, row, local_path):
         match, sim, reason = songs_match(row["path"], local_path)
         if not match:
@@ -7477,6 +9770,8 @@ class MacetaApp(tk.Tk):
             # mano. NO se escala (eso es solo para FAKE/calidad baja), si
             # no, nunca aparecería nada en Revisar.
             self._escalation.pop(orig_iid, None)
+            self._descartar_descarga(row, local_path,
+                                     f"no coincide ({reason})")
             self.after(0, self._set_slsk_status, orig_iid,
                        f"✗ no coincide ({reason})")
             self.after(0, self._release_active, orig_iid)
@@ -7484,6 +9779,8 @@ class MacetaApp(tk.Tk):
         q_ok, q_reason = verify_download_quality(
             local_path, min_bitrate=self._min_bitrate_for(row))
         if not q_ok:
+            self._descartar_descarga(row, local_path,
+                                     f"calidad baja ({q_reason})")
             if self._escalate_fake(orig_iid, row, q_reason):
                 # La versión descartada (FAKE/mala) a la papelera: así no se
                 # acumulan copias de la misma canción ni se llena el disco.
@@ -7515,7 +9812,9 @@ class MacetaApp(tk.Tk):
             return
         try:
             new_path = substitute_file(row["path"], local_path,
-                                       keep_name=keep_new)
+                                       keep_name=keep_new,
+                                       motivo=f"parecido {int(round(sim * 100))}%",
+                                       modo="auto")
         except Exception as e:
             self.after(0, self._set_slsk_status, orig_iid, f"error sust.: {e}")
             self.after(0, self._release_active, orig_iid)
@@ -8250,7 +10549,15 @@ class MacetaApp(tk.Tk):
                     client.enqueue_download(resp["username"], payload)
                 except Exception as e:
                     log.warning("enqueue_download failed: %s", e)
+                    audit("error", modo="manual",
+                          peer=resp.get("username", ""),
+                          detalle=f"no se pudo encolar: {e}")
                     continue
+                audit("descarga", modo="manual",
+                      peer=resp.get("username", ""),
+                      detalle=f"{_file_ext(f) or '?'} "
+                              f"{(f.get('size') or 0) / 1048576:.1f} MB",
+                      fichero=f.get("filename"))
                 key = (resp["username"], (f["filename"] or "").lower())
                 if n is not None:
                     self._dl_num[key] = n
@@ -8416,7 +10723,10 @@ class MacetaApp(tk.Tk):
                 if not tmp_out.exists() or tmp_out.stat().st_size == 0:
                     raise RuntimeError("ffmpeg no generó salida")
                 # Sustituir: original -> archivo/, tmp_out -> orig.stem.mp3
-                new_path = substitute_file(str(orig), str(tmp_out))
+                audit("conversion", cancion=str(orig), modo="auto",
+                      detalle=f"{(row.get('codec') or '?').upper()} → MP3 320")
+                new_path = substitute_file(str(orig), str(tmp_out),
+                                           motivo="conversión a MP3 320")
                 row["path"] = str(new_path)
                 row["name"] = new_path.name
                 fresh = scan_row(str(new_path))
@@ -8496,7 +10806,9 @@ class MacetaApp(tk.Tk):
             self.after(500, self._player_poll)
 
     def _on_close(self):
+        audit("cierre", detalle=f"Maceta {VERSION}")
         self.on_stop_playback()
+        self._save_current_state()
         self._save_column_widths()
         self._save_layout()
         save_index()
@@ -8531,12 +10843,27 @@ class MacetaApp(tk.Tk):
             tab = self.notebook.index(self.notebook.select())
         except Exception:
             tab = 0
-        save_user_state({"window_geometry": geo, "active_tab": int(tab),
-                         "sash": sash})
+        state = {"window_geometry": geo, "active_tab": int(tab), "sash": sash}
+        # También en memoria: _apply_saved_sashes lee de aquí, y si se queda
+        # con lo de al arrancar deshace cada arrastre al cambiar de pestaña.
+        self._user_state.update(state)
+        save_user_state(state)
+
+    def _flush_layout_save(self):
+        """Ejecuta ya el guardado pendiente del _schedule_layout_save."""
+        if not getattr(self, "_layout_job", None):
+            return
+        try:
+            self.after_cancel(self._layout_job)
+        except Exception:
+            pass
+        self._layout_job = None
+        self._save_layout()
 
     def _on_tab_layout(self, _event=None):
         """Los divisores de una pestaña solo se pueden colocar cuando se
         muestra: al cambiar de pestaña se aplican los suyos."""
+        self._flush_layout_save()
         self.after(120, self._apply_saved_sashes)
         self._schedule_layout_save()
 
@@ -8695,6 +11022,15 @@ class MacetaApp(tk.Tk):
 
     # ---------- Anchos de columna persistentes ----------
 
+    def _marshal(self, callback, *args):
+        """`after(0, …)` desde un hilo, tolerando que la ventana ya no
+        esté: si cierras Maceta mientras un hilo trabaja, Tk ya no
+        acepta trabajo nuevo y no es motivo para un traceback."""
+        try:
+            self.after(0, callback, *args)
+        except (tk.TclError, RuntimeError):
+            pass
+
     def _tracked_trees(self) -> dict:
         """Tablas cuyos anchos de columna se recuerdan entre sesiones."""
         names = ("tree", "search_tree", "results_tree",
@@ -8779,6 +11115,9 @@ class MacetaApp(tk.Tk):
                         arch.stem + "." + str(int(time.time())) + arch.suffix
                     )
                 shutil.move(str(orig), str(arch))
+                audit("borrado", cancion=str(orig), modo="manual",
+                      detalle=f"{row.get('verdict') or 'sin analizar'}"
+                              f" → archivo/", archivada=str(arch))
                 self.tree.delete(iid)
                 self.rows_by_iid.pop(iid, None)
                 self._retry_queue.pop(iid, None)
@@ -8867,7 +11206,8 @@ class MacetaApp(tk.Tk):
         dónde salió la decisión: 'manual', 'link' o la similitud de audio."""
         try:
             new_path = substitute_file(row["path"], downloaded_path,
-                                       keep_name=keep_name)
+                                       keep_name=keep_name, motivo=reason,
+                                       modo="manual")
         except Exception as e:
             messagebox.showerror("Maceta", f"No se pudo sustituir: {e}")
             return
@@ -8915,6 +11255,8 @@ class MacetaApp(tk.Tk):
         self._manual_needed.clear()
         self.progress.set(0)
         self.folder.set("")
+        self._user_state["last_folder"] = ""
+        save_user_state({"last_folder": ""})
         self._wish_sync_review_rows()
         self.status.set("Lista vaciada")
 
@@ -8934,13 +11276,50 @@ class MacetaApp(tk.Tk):
             ):
                 self._start_analysis([iid])
             return
-        if row["freqs"] is None:
-            messagebox.showinfo(
-                "Maceta",
-                f"No hay datos de espectro para '{row['name']}'\n"
-                f"(estado: {row['verdict']} — {row['detail']})",
-            )
+        if row.get("freqs") is None:
+            # El índice guarda el corte y el BPM, no el espectro entero
+            # (serían megas por canción), así que tras reabrir Maceta hay
+            # que volver a calcularlo. Antes aquí salía un «no hay datos»
+            # y el espectro no se veía nunca más.
+            if not Path(row["path"]).exists():
+                messagebox.showinfo(
+                    "Maceta", f"El fichero ya no está:\n{row['path']}")
+                return
+            self.status.set(f"Calculando el espectro de {row['name']}…")
+            threading.Thread(target=self._spectrum_worker,
+                             args=(iid, row), daemon=True,
+                             name="espectro").start()
             return
+        SpectrumWindow(self, row)
+
+    def _spectrum_worker(self, iid, row):
+        """Recalcula el espectro de una canción y abre la ventana."""
+        try:
+            dur = row.get("duration_s") or 0
+            tope = float(ANALYSIS_MAX_SECONDS)
+            if dur > tope:
+                offset = max(0.0, (dur - tope) / 2)
+                y, sr = librosa.load(row["path"], sr=None, mono=True,
+                                     offset=offset, duration=tope)
+            else:
+                y, sr = librosa.load(row["path"], sr=None, mono=True)
+            if y.size == 0:
+                raise ValueError("audio vacío")
+            freqs, psd_db = compute_spectrum(y, sr)
+        except Exception as e:
+            log.warning("espectro de %s: %s", row.get("name"), e)
+            self._marshal(self.status.set,
+                          f"No se pudo calcular el espectro: {e}")
+            return
+        row["freqs"], row["psd_db"], row["sr_used"] = freqs, psd_db, sr
+        save_spectrum_curve(row["path"], freqs, psd_db)
+        self._marshal(self._abrir_espectro, iid)
+
+    def _abrir_espectro(self, iid):
+        row = self.rows_by_iid.get(iid)
+        if not row or row.get("freqs") is None:
+            return
+        self.status.set(f"Espectro de {row['name']}")
         SpectrumWindow(self, row)
 
     def on_export(self):
@@ -9048,6 +11427,8 @@ class MacetaApp(tk.Tk):
             row["analyzed"] = True
             row["slsk_status"] = ""
             index_mark_ready(row["path"])
+            audit("verificada", cancion=row["path"], modo="manual",
+                  detalle="dada por buena desde Sustituidas")
             if self.tree.exists(iid):
                 self.tree.item(iid, values=self._row_values(row),
                                tags=(row["verdict"],))
@@ -9055,6 +11436,53 @@ class MacetaApp(tk.Tk):
         self._schedule_filter_refresh()
         self._schedule_folder_refresh(rebuild=False)
         self.status.set(f"✓ {len(objetivo)} dadas por buenas → Listas")
+
+    def on_unmark_substituted(self):
+        """Lo contrario del botón verde: saca de «Sustituidas» lo que no
+        quedó bien. Sin selección va a por las rojas (la descarga sigue
+        siendo FAKE o dio error), que son las que no se pueden dar por
+        buenas. Vuelven a su veredicto, listas para rebuscar."""
+        sel = [i for i in self.tree.selection() if i in self.rows_by_iid]
+        if sel:
+            objetivo = [i for i in sel
+                        if row_bucket(self.rows_by_iid[i]) == "sustituidas"]
+            if not objetivo:
+                objetivo = sel
+        else:
+            objetivo = [
+                i for i in self._scope_iids()
+                if row_bucket(self.rows_by_iid[i]) == "sustituidas"
+                and (self.rows_by_iid[i].get("verdict") or "") in
+                ("FAKE", "ERROR")]
+        if not objetivo:
+            messagebox.showinfo(
+                "Maceta",
+                "No hay sustituidas en rojo (FAKE o con error).\n\n"
+                "Si quieres sacar otras, selecciónalas primero.")
+            return
+        if not messagebox.askyesno(
+            "Maceta",
+            f"Sacar {len(objetivo)} canción(es) de Sustituidas?\n\n"
+            "No se toca ningún fichero: solo se olvida la marca y "
+            "vuelven a su estado (FAKE, error…) para poder "
+            "rebuscarlas.",
+        ):
+            return
+        for iid in objetivo:
+            row = self.rows_by_iid.get(iid)
+            if not row:
+                continue
+            index_unmark_substituted(row["path"])
+            audit("desmarcada", cancion=row["path"], modo="manual",
+                  detalle=f"vuelve a {row.get('verdict') or 'pendiente'}")
+            row["slsk_status"] = ""
+            if self.tree.exists(iid):
+                self.tree.item(iid, values=self._row_values(row),
+                               tags=(row.get("verdict") or "PENDING",))
+        save_index()
+        self._schedule_filter_refresh()
+        self._schedule_folder_refresh(rebuild=False)
+        self.status.set(f"↩ {len(objetivo)} fuera de Sustituidas")
 
     def on_slsk_fakes(self):
         client = self._connected_client()
@@ -9321,8 +11749,11 @@ class MacetaApp(tk.Tk):
                     self.on_wish_remove, side=tk.LEFT, padx=(10, 0))
         icon_button(bar, "🧹", "Quitar de la lista los ya descargados",
                     self.on_wish_clear_done, side=tk.LEFT)
+        icon_button(bar, "📥", "Mandar los seleccionados (ya descargados) "
+                    "a una carpeta de tu biblioteca",
+                    self.on_wish_move_to_library, side=tk.LEFT, padx=(10, 0))
         icon_button(bar, "📂", "Abrir la carpeta donde se bajan",
-                    self.on_wish_open_folder, side=tk.LEFT, padx=(10, 0))
+                    self.on_wish_open_folder, side=tk.LEFT)
         self.wish_count = ttk.Label(bar, text="", foreground="#888")
         self.wish_count.pack(side=tk.RIGHT)
 
@@ -9351,6 +11782,7 @@ class MacetaApp(tk.Tk):
         for st, col in WISH_COLORS.items():
             self.wish_tree.tag_configure(st, foreground=col)
         self.wish_tree.bind("<Double-1>", self._wish_open_selected)
+        self._bind_context_menu(self.wish_tree, self._build_wish_context)
         self._refresh_wishlist_tree()
 
     def _update_wish_count(self):
@@ -9368,6 +11800,21 @@ class MacetaApp(tk.Tk):
         if falta:
             txt += f" · {falta} sin encontrar"
         self.wish_count.configure(text=txt)
+
+    def _build_wish_context(self, iid):
+        m = tk.Menu(self, tearoff=0)
+        tiene = bool(iid)
+        m.add_command(label="📥 Mandar a la biblioteca…",
+                      command=self.on_wish_move_to_library,
+                      state=("normal" if tiene else "disabled"))
+        m.add_command(label="↻ Reintentar la búsqueda",
+                      command=self.on_wish_retry,
+                      state=("normal" if tiene else "disabled"))
+        m.add_separator()
+        m.add_command(label="🗑 Quitar de la lista",
+                      command=self.on_wish_remove,
+                      state=("normal" if tiene else "disabled"))
+        return m
 
     def _refresh_wishlist_tree(self):
         if not hasattr(self, "wish_tree"):
@@ -9399,6 +11846,10 @@ class MacetaApp(tk.Tk):
             if it and it["id"] not in self.active_by_iid:
                 it["status"] = "pendiente"
         self._wish_search_pending(only=set(sel))
+
+    def _wish_selected_items(self) -> list:
+        sel = set(self.wish_tree.selection())
+        return [it for it in self.wishlist if it["id"] in sel]
 
     def on_wish_remove(self):
         sel = set(self.wish_tree.selection())
@@ -9645,6 +12096,9 @@ class MacetaApp(tk.Tk):
         pick = None
         ref_row = self.rows_by_iid.get(link_iid) if link_iid else None
         min_br = self._min_bitrate_for(ref_row)
+        # Lo que ya se bajó para esta canción y no valía no se vuelve a
+        # bajar: el descarte vive en disco y sobrevive a los reinicios.
+        descartadas = rejects_for((ref_row or {}).get("path") or query)
         auto_note = ""
         want_picker = force_picker or (allow_picker
                                        and self.ask_quality_var.get())
@@ -9653,7 +12107,8 @@ class MacetaApp(tk.Tk):
             # preguntar: se baja el mejor de esos y no se abre el picker.
             pick = choose_best(exact_responses(responses, query), query,
                                min_bitrate=min_br,
-                               filters=self._search_filters())
+                               filters=self._search_filters(),
+                               excluir=descartadas)
             if pick is not None:
                 want_picker = False
                 auto_note = " · exacta"
@@ -9681,7 +12136,8 @@ class MacetaApp(tk.Tk):
                 return False, "saltado por usuario"
         elif pick is None:
             pick = choose_best(responses, query, min_bitrate=min_br,
-                               filters=self._search_filters())
+                               filters=self._search_filters(),
+                               excluir=descartadas)
         if not pick:
             n_files = sum(len(r.get("files") or []) for r in responses or [])
             if not responses:
@@ -9689,6 +12145,10 @@ class MacetaApp(tk.Tk):
                     return False, (f"nadie respondió "
                                    f"({len(attempts)} variantes probadas)")
                 return False, "nadie respondió (query demasiado específica?)"
+            if descartadas:
+                return False, (f"{n_files} ficheros: ninguno pasa el filtro "
+                               f"o ya los descartaste "
+                               f"({len(descartadas)} descartes)")
             return False, (f"{n_files} ficheros, ninguno pasa el filtro "
                            f"(min {min_br} kbps)")
         resp, f = pick
@@ -9708,7 +12168,8 @@ class MacetaApp(tk.Tk):
         if (link_iid and link_iid in self.rows_by_iid
                 and self.auto_escalate_var.get()):
             ranked = ranked_candidates(responses, query, min_br,
-                                       self._search_filters())
+                                       self._search_filters(),
+                                       excluir=descartadas)
             if len(ranked) > 1:
                 self._escalation[link_iid] = {
                     "cands": ranked,
@@ -9729,7 +12190,23 @@ class MacetaApp(tk.Tk):
         """Encola una candidata concreta y la vincula al row original.
         Devuelve la etiqueta de calidad (p. ej. '320kbps', 'FLAC')."""
         payload = [{"filename": f["filename"], "size": f.get("size", 0)}]
-        client.enqueue_download(resp["username"], payload)
+        orig = (self.rows_by_iid.get(link_iid) or {}).get("path") \
+            if link_iid else None
+        try:
+            client.enqueue_download(resp["username"], payload)
+        except Exception as e:
+            # Que una descarga NO llegue a pedirse también es auditable:
+            # si no, en el histórico parece que nunca se intentó.
+            audit("error", cancion=orig, modo="auto",
+                  peer=resp.get("username", ""),
+                  detalle=f"no se pudo encolar: {e}",
+                  fichero=f.get("filename"))
+            raise
+        audit("descarga", cancion=orig, modo="auto",
+              peer=resp.get("username", ""),
+              detalle=f"{_file_ext(f) or '?'} "
+                      f"{(f.get('size') or 0) / 1048576:.1f} MB",
+              query=query, fichero=f.get("filename"))
         key = (resp["username"], (f["filename"] or "").lower())
         self._dl_num[key] = n
         self.finalized_dl_keys.discard(key)
@@ -9757,6 +12234,16 @@ class MacetaApp(tk.Tk):
         plan = self._escalation.get(orig_iid)
         if not plan:
             return False
+        tope = int(self._num(self.max_escalations_var, 4))
+        if tope and len(plan["tried"]) >= tope:
+            log.info("escalate iid=%s: tope de %d versiones alcanzado",
+                     orig_iid, tope)
+            self.after(0, self._set_slsk_status, orig_iid,
+                       f"⚠ revisar — {tope} versiones probadas, todas malas")
+            self._escalation.pop(orig_iid, None)
+            audit("error", modo="auto", query=plan.get("query"),
+                  detalle=f"{tope} versiones probadas y ninguna buena")
+            return False
         client = self._slsk_client()
         if client is None:
             return False
@@ -9774,6 +12261,8 @@ class MacetaApp(tk.Tk):
                 log.warning("escalate enqueue failed: %s", e)
                 continue
             n_try = len(plan["tried"])
+            self._dl_try[(resp["username"],
+                          (f.get("filename") or "").lower())] = n_try
             log.info("escalate iid=%s intento %d (%s) tras: %s",
                      orig_iid, n_try, tag, reason)
             self.after(0, self._set_slsk_status, orig_iid,
@@ -10102,6 +12591,304 @@ MACETA_MANUAL = [
         "«borrado» en la papelera.",
     ]),
 ]
+
+
+TEST_RE = re.compile(
+    r"^(tests/[\w./-]+\.py)::([^\s]+?)\s+(PASSED|FAILED|ERROR|SKIPPED"
+    r"|XFAIL|XPASS)")
+
+#: estado de pytest -> (emoji, cuenta como fallo)
+TEST_STATES = {
+    "PASSED":  ("✅", False),
+    "FAILED":  ("❌", True),
+    "ERROR":   ("⛔", True),
+    "SKIPPED": ("⏭", False),
+    "XFAIL":   ("⚠", False),
+    "XPASS":   ("⚠", False),
+}
+
+
+def parse_pytest_output(salida: str) -> dict:
+    """Saca de la salida de `pytest -v` qué test pasó y cuál no.
+
+    Devuelve {"por_fichero": {fichero: [(test, estado), …]},
+              "pasados": n, "fallados": n, "saltados": n, "total": n}.
+    """
+    por_fichero, pasados, fallados, saltados = {}, 0, 0, 0
+    for linea in (salida or "").splitlines():
+        m = TEST_RE.match(linea.strip())
+        if not m:
+            continue
+        fichero, test, estado = m.groups()
+        por_fichero.setdefault(fichero, []).append((test, estado))
+        if estado == "PASSED":
+            pasados += 1
+        elif estado in ("FAILED", "ERROR"):
+            fallados += 1
+        else:
+            saltados += 1
+    return {"por_fichero": por_fichero, "pasados": pasados,
+            "fallados": fallados, "saltados": saltados,
+            "total": pasados + fallados + saltados}
+
+
+class TestsDialog(tk.Toplevel):
+    """Pasa la suite de tests y enseña qué ha salido bien y qué no.
+
+    Es la red de seguridad de las actualizaciones automáticas: tras
+    actualizar, aquí se ve de un vistazo si esta versión está sana en
+    ESTE ordenador, no solo en el del que la escribió."""
+
+    def __init__(self, app, autorun=True):
+        super().__init__(app)
+        self.app = app
+        self.title("Tests de Maceta")
+        center_window(self, 980, 620)
+        self.transient(app)
+        self._proc = None
+        self._salida = ""
+
+        cab = ttk.Frame(self, padding=(10, 10, 10, 4))
+        cab.pack(fill=tk.X)
+        self.estado_var = tk.StringVar(value="Listo para pasar los tests.")
+        ttk.Label(cab, textvariable=self.estado_var,
+                  font=("TkDefaultFont", 13, "bold")).pack(side=tk.LEFT)
+        self.run_btn = ttk.Button(cab, text="▶ Pasar los tests",
+                                  command=self.on_run)
+        self.run_btn.pack(side=tk.RIGHT)
+
+        ttk.Label(self, foreground="#888", padding=(10, 0, 10, 6),
+                  wraplength=940, justify="left",
+                  text="Comprueban que esta versión hace lo que promete: "
+                       "análisis, descargas, sustituciones, lo que se "
+                       "recuerda al reabrir y que todas las ventanas "
+                       "abren. Mientras corren puede que veas ventanas "
+                       "parpadear — es normal, son los tests de interfaz."
+                  ).pack(fill=tk.X)
+
+        cols = ("estado",)
+        wrap, self.tree = make_scrollable_tree(
+            self, columns=cols, show="tree headings", selectmode="browse")
+        wrap.pack(fill=tk.BOTH, expand=True, padx=10)
+        self.tree.heading("#0", text="Test")
+        self.tree.column("#0", width=620, anchor=tk.W)
+        self.tree.heading("estado", text="Resultado")
+        self.tree.column("estado", width=160, anchor=tk.W)
+        self.tree.tag_configure("fichero",
+                                font=("TkDefaultFont", 12, "bold"))
+        self.tree.tag_configure("mal", foreground="#d0211a")
+
+        barra = ttk.Frame(self, padding=10)
+        barra.pack(fill=tk.X)
+        ttk.Button(barra, text="Ver salida completa…",
+                   command=self._ver_salida).pack(side=tk.LEFT)
+        ttk.Button(barra, text="Copiar",
+                   command=self._copiar).pack(side=tk.LEFT, padx=6)
+        ttk.Button(barra, text="Cerrar", command=self.destroy).pack(
+            side=tk.RIGHT)
+
+        if autorun:
+            self.after(200, self.on_run)
+
+    # ---------- Ejecutar ----------
+
+    def on_run(self):
+        if self._proc is not None:
+            return
+        carpeta = MACETA_ROOT / "tests"
+        if not carpeta.is_dir():
+            self.estado_var.set("No hay carpeta tests/ junto a maceta.py.")
+            return
+        self.tree.delete(*self.tree.get_children())
+        self.run_btn.state(["disabled"])
+        self.estado_var.set("Pasando los tests… (puede tardar un par de "
+                            "minutos)")
+        threading.Thread(target=self._worker, daemon=True,
+                         name="tests").start()
+
+    def _worker(self):
+        t0 = time.time()
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-v", "--tb=line",
+                 "-p", "no:cacheprovider"],
+                cwd=str(MACETA_ROOT), capture_output=True, text=True,
+                timeout=900)
+            self._proc = None
+            salida = (proc.stdout or "") + (proc.stderr or "")
+        except FileNotFoundError:
+            salida = "No se encontró pytest en este entorno."
+        except subprocess.TimeoutExpired:
+            salida = "Los tests tardaron demasiado (>15 min) y se cortaron."
+        except Exception as e:                       # noqa: BLE001
+            salida = f"No se pudieron pasar los tests: {e}"
+        self.after(0, self._done, salida, time.time() - t0)
+
+    def _done(self, salida, segundos):
+        self._salida = salida
+        self._proc = None
+        try:
+            self.run_btn.state(["!disabled"])
+        except tk.TclError:
+            return                      # la ventana ya no está
+        res = parse_pytest_output(salida)
+        for fichero in sorted(res["por_fichero"]):
+            tests = res["por_fichero"][fichero]
+            malos = sum(1 for _t, e in tests
+                        if TEST_STATES.get(e, ("", False))[1])
+            nodo = self.tree.insert(
+                "", "end", text=fichero, open=bool(malos),
+                values=(f"{len(tests) - malos}/{len(tests)} bien",),
+                tags=("fichero",) + (("mal",) if malos else ()))
+            for test, estado in tests:
+                emoji, es_fallo = TEST_STATES.get(estado, ("•", False))
+                self.tree.insert(nodo, "end", text=f"    {test}",
+                                 values=(f"{emoji} {estado.lower()}",),
+                                 tags=("mal",) if es_fallo else ())
+        if not res["total"]:
+            self.estado_var.set("No se pudo leer el resultado — mira la "
+                                "salida completa.")
+            messagebox.showwarning("Maceta", salida[-800:] or "Sin salida.")
+            return
+        resumen = (f"{res['pasados']} bien · {res['fallados']} mal · "
+                   f"{res['saltados']} saltados · {segundos:.0f} s")
+        self.estado_var.set(("✅ Todo correcto — " if not res["fallados"]
+                             else "❌ Hay fallos — ") + resumen)
+        if res["fallados"]:
+            fallos = [f"{f}::{t}" for f, ts in res["por_fichero"].items()
+                      for t, e in ts if TEST_STATES.get(e, ("", False))[1]]
+            messagebox.showerror(
+                "Tests de Maceta",
+                f"{res['fallados']} test(s) han fallado de "
+                f"{res['total']}:\n\n" + "\n".join(fallos[:12])
+                + ("\n…" if len(fallos) > 12 else ""))
+        else:
+            messagebox.showinfo(
+                "Tests de Maceta",
+                f"✅ {res['pasados']} tests pasados de {res['total']} en "
+                f"{segundos:.0f} segundos.\n\nEsta versión "
+                f"({VERSION}) está sana en este ordenador.")
+
+    # ---------- Salida cruda ----------
+
+    def _ver_salida(self):
+        win = tk.Toplevel(self)
+        win.title("Salida de pytest")
+        center_window(win, 900, 560)
+        txt = tk.Text(win, wrap="none", padx=8, pady=6)
+        txt.pack(fill=tk.BOTH, expand=True)
+        txt.insert("1.0", self._salida or "(todavía no se ha pasado nada)")
+        txt.configure(state="disabled")
+
+    def _copiar(self):
+        self.clipboard_clear()
+        self.clipboard_append(self._salida or "")
+        self.estado_var.set("Salida copiada al portapapeles.")
+
+
+class AuditDetailDialog(tk.Toplevel):
+    """Todo lo que se guardó de un evento, tal cual, sin recortar."""
+
+    def __init__(self, app, reg):
+        super().__init__(app)
+        self.title(f"Detalle — {audit_label(reg)}")
+        center_window(self, 760, 420)
+        self.transient(app)
+
+        cabecera = (f"{audit_label(reg)}  ·  {reg.get('ts', '')}  ·  "
+                    f"{AUDIT_MODES.get(reg.get('modo'), reg.get('modo', ''))}")
+        ttk.Label(self, text=cabecera, padding=(10, 10, 10, 4),
+                  font=("TkDefaultFont", 13, "bold")).pack(fill=tk.X)
+
+        cuerpo = tk.Text(self, wrap="word", height=16, padx=10, pady=8)
+        cuerpo.pack(fill=tk.BOTH, expand=True, padx=10)
+        etiquetas = {
+            "cancion": "Canción", "nombre": "Nombre", "peer": "Peer",
+            "detalle": "Detalle", "nueva": "Fichero nuevo",
+            "archivada": "Original archivado en", "query": "Búsqueda",
+            "fichero": "Fichero remoto", "v": "Versión de Maceta",
+            "ts": "Cuándo", "modo": "Quién lo decidió", "ev": "Evento",
+        }
+        for clave in ("ev", "ts", "modo", "nombre", "cancion", "peer",
+                      "query", "fichero", "detalle", "nueva", "archivada",
+                      "v"):
+            if reg.get(clave) in (None, ""):
+                continue
+            valor = reg[clave]
+            if clave == "modo":
+                valor = AUDIT_MODES.get(valor, valor)
+            cuerpo.insert("end", f"{etiquetas.get(clave, clave)}: ", "k")
+            cuerpo.insert("end", f"{valor}\n")
+        sobrantes = {k: v for k, v in reg.items() if k not in etiquetas}
+        if sobrantes:
+            cuerpo.insert("end", "\n" + json.dumps(sobrantes, indent=2,
+                                                   ensure_ascii=False))
+        cuerpo.tag_configure("k", font=("TkDefaultFont", 12, "bold"))
+        cuerpo.configure(state="disabled")
+
+        barra = ttk.Frame(self, padding=10)
+        barra.pack(fill=tk.X)
+        ttk.Button(barra, text="Copiar",
+                   command=lambda: (self.clipboard_clear(),
+                                    self.clipboard_append(
+                                        json.dumps(reg, ensure_ascii=False)))
+                   ).pack(side=tk.LEFT)
+        ttk.Button(barra, text="Cerrar", command=self.destroy).pack(
+            side=tk.RIGHT)
+
+
+class AuditHistoryDialog(tk.Toplevel):
+    """Vida entera de una canción: qué se buscó, qué se bajó y de quién,
+    qué la sustituyó y si lo decidió Maceta o tú."""
+
+    def __init__(self, app, nombre, regs):
+        super().__init__(app)
+        self.title(f"Historial — {nombre}")
+        center_window(self, 900, 480)
+        self.transient(app)
+        self._regs = {}
+
+        ttk.Label(self, text=f"{len(regs)} evento(s) registrados para "
+                             f"«{nombre}»",
+                  padding=(10, 10, 10, 4)).pack(fill=tk.X)
+
+        cols = ("cuando", "evento", "modo", "peer", "detalle")
+        wrap, self.tree = make_scrollable_tree(
+            self, columns=cols, show="headings", selectmode="browse")
+        wrap.pack(fill=tk.BOTH, expand=True, padx=10)
+        for c, (t, w) in [("cuando",  ("Cuándo",  150)),
+                          ("evento",  ("Evento",  160)),
+                          ("modo",    ("Quién",   90)),
+                          ("peer",    ("Peer",    130)),
+                          ("detalle", ("Detalle", 330))]:
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor=tk.W)
+        for reg in regs:
+            iid = self.tree.insert("", "end", values=(
+                (reg.get("ts") or "").replace("T", "  "),
+                audit_label(reg),
+                AUDIT_MODES.get(reg.get("modo"), reg.get("modo") or "—"),
+                reg.get("peer") or "—",
+                reg.get("detalle") or ""))
+            self._regs[iid] = reg
+        if not regs:
+            ttk.Label(self, foreground="#888", padding=(10, 6),
+                      text="Nada registrado todavía: la auditoría empieza "
+                           "a contar desde la v0.5.4.").pack(fill=tk.X)
+        self.tree.bind("<Double-1>", self._detalle)
+
+        barra = ttk.Frame(self, padding=10)
+        barra.pack(fill=tk.X)
+        ttk.Label(barra, foreground="#888",
+                  text="Doble clic en una línea para verla entera").pack(
+                      side=tk.LEFT)
+        ttk.Button(barra, text="Cerrar", command=self.destroy).pack(
+            side=tk.RIGHT)
+
+    def _detalle(self, _event=None):
+        sel = self.tree.selection()
+        if sel and sel[0] in self._regs:
+            AuditDetailDialog(self, self._regs[sel[0]])
 
 
 class ManualDialog(tk.Toplevel):
@@ -10987,7 +13774,9 @@ OPTION_TABS = [
       "min": -120.0, "max": -10.0, "step": 5.0,
       "label": "Sensibilidad del corte (dB)",
       "hint": "Energía mínima respecto al pico para considerar que ahí "
-              "todavía hay señal. Más negativo = detecta cortes más altos."},
+              "todavía hay señal. Más negativo = detecta cortes más altos.\n"
+              "OJO: cambiarlo invalida el análisis ya hecho (habría que "
+              "repetirlo). Volviendo al valor de antes se recupera."},
      {"src": "app", "key": "scan_mode_var", "kind": "choice",
       "choices": ["completo", "rapido"],
       "label": "Modo de escaneo",
@@ -11004,6 +13793,20 @@ OPTION_TABS = [
       "min": 1, "max": 2000, "step": 10,
       "label": "Tamaño máximo de descarga (MB)",
       "hint": "Descarta discos enteros colados como una sola canción."},
+     {"src": "app", "key": "max_escalations_var", "kind": "int",
+      "min": 0, "max": 20, "step": 1,
+      "label": "Versiones a probar si sale FAKE",
+      "hint": "Cuando «Si FAKE, la siguiente» está puesto y la descarga "
+              "sigue siendo mala, Maceta baja la siguiente mejor versión. "
+              "Este es el tope de intentos por canción (0 = sin tope). "
+              "Por eso en Descargas puedes ver la misma canción varias "
+              "veces: salen marcadas «·2», «·3»…"},
+     {"src": "app", "key": "stall_minutes_var", "kind": "int",
+      "min": 0, "max": 180, "step": 5,
+      "label": "Minutos en cola antes de rendirse",
+      "hint": "Si un peer te deja en su cola sin mandar nada durante este "
+              "tiempo, se cancela y se prueba otra versión. 0 = esperar "
+              "para siempre."},
     ]),
     ("General", [
      {"src": "app", "key": "restore_last_folder_var", "kind": "bool",
@@ -11025,6 +13828,11 @@ OPTION_TABS = [
       "cmd": "clear_index",
       "hint": "Olvida todos los análisis guardados. La próxima vez habrá "
               "que analizar desde cero."},
+     {"kind": "action", "label": "Descartes",
+      "button": "Olvidar descartes", "cmd": "clear_rejects",
+      "hint": "Cuando una descarga no coincide o sale mala, Maceta apunta "
+              "esa versión para no volver a bajarla nunca. Esto borra esa "
+              "lista: todo vuelve a estar disponible."},
      {"kind": "action", "label": "Ventana", "button": "Olvidar posición",
       "cmd": "reset_layout",
       "hint": "Descarta el tamaño, el sitio y los divisores guardados."},
@@ -11151,6 +13959,13 @@ OPTION_TABS = [
       "hint": "Devuelve a la biblioteca los originales archivados que "
               "sean buenos (320+/lossless) y no estén ya duplicados. "
               "Deja las copias repetidas y las de baja calidad."},
+     {"kind": "action", "label": "Espacio en archivo/",
+      "button": "🗑 Vaciar archivo…",
+      "cmd": "purge_archive",
+      "hint": "archivo/ solo crece: cada sustitución deja ahí el "
+              "original. Esto te dice cuánto ocupa y te deja tirar a la "
+              "papelera lo que ya no aporta (copias repetidas y "
+              "originales cuya canción ya tienes) o todo."},
     ]),
     ("Reintentos", [
      {"src": "app", "key": "auto_retry_var", "kind": "bool",
@@ -11219,6 +14034,40 @@ OPTION_TABS = [
 ]
 
 
+def panel_con_scroll(parent, ancho_rueda=True):
+    """Devuelve un frame interior que se puede estirar todo lo que haga
+    falta: si no cabe en la ventana, aparece una barra y se baja.
+
+    Las pestañas de Opciones y los diálogos largos se cortaban por abajo
+    en pantallas pequeñas y no había forma de llegar a lo último."""
+    envoltorio = ttk.Frame(parent)
+    envoltorio.pack(fill=tk.BOTH, expand=True)
+    lienzo = tk.Canvas(envoltorio, highlightthickness=0)
+    barra = ttk.Scrollbar(envoltorio, orient="vertical",
+                          command=lienzo.yview)
+    interior = ttk.Frame(lienzo, padding=(2, 2))
+    ventana = lienzo.create_window((0, 0), window=interior, anchor="nw")
+
+    def _ajustar(_e=None):
+        lienzo.configure(scrollregion=lienzo.bbox("all"))
+        lienzo.itemconfigure(ventana, width=lienzo.winfo_width())
+
+    interior.bind("<Configure>", _ajustar)
+    lienzo.bind("<Configure>", _ajustar)
+    lienzo.configure(yscrollcommand=barra.set)
+    lienzo.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    barra.pack(side=tk.RIGHT, fill=tk.Y)
+    if ancho_rueda:
+        def _rueda(event):
+            if lienzo.winfo_exists():
+                lienzo.yview_scroll(int(-event.delta), "units")
+        lienzo.bind("<Enter>",
+                    lambda _e: lienzo.bind_all("<MouseWheel>", _rueda))
+        lienzo.bind("<Leave>",
+                    lambda _e: lienzo.unbind_all("<MouseWheel>"))
+    return interior
+
+
 class OptionsDialog(tk.Toplevel):
     """Todo lo configurable del programa en un sitio.
 
@@ -11243,9 +14092,9 @@ class OptionsDialog(tk.Toplevel):
         nb = ttk.Notebook(self)
         nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 4))
         for title, fields in OPTION_TABS:
-            frame = ttk.Frame(nb, padding=12)
+            frame = ttk.Frame(nb)
             nb.add(frame, text=title)
-            self._build_fields(frame, fields, cfg)
+            self._build_fields(panel_con_scroll(frame), fields, cfg)
             if tab and title.lower().startswith(tab.lower()):
                 nb.select(frame)
 
@@ -11412,6 +14261,9 @@ class OptionsDialog(tk.Toplevel):
     def _do_colors(self):
         ColorEditorDialog(self.app)
 
+    def _do_purge_archive(self):
+        self.app.on_purge_archive(self._resultado)
+
     def _do_clean_archive(self):
         self._resultado("Analizando archivo/…")
         self.update_idletasks()
@@ -11445,6 +14297,12 @@ class OptionsDialog(tk.Toplevel):
         n = clear_index()
         self._result_var.set(f"Índice vaciado: {n} análisis olvidados")
 
+    def _do_clear_rejects(self):
+        n = forget_rejects()
+        self._result_var.set(
+            f"{n} descarte(s) olvidados: esas versiones vuelven a poder "
+            f"bajarse")
+
     def _do_reset_layout(self):
         save_user_state({"window_geometry": "", "sash": {}, "active_tab": 0})
         self._result_var.set(
@@ -11457,7 +14315,50 @@ class OptionsDialog(tk.Toplevel):
 
     # ---------- guardar / cancelar ----------
 
+    #: preferencia → variable de la app, para los ajustes que invalidan
+    #: el análisis ya hecho (los que entran en _params_ok).
+    AJUSTES_DE_ANALISIS = {
+        "cutoff_threshold_db": "cutoff_threshold_db",
+        "analysis_max_seconds": "analysis_max_seconds",
+        "scan_mode": "scan_mode_var",
+    }
+
+    def _invalida_el_analisis(self) -> bool:
+        """¿El usuario ha tocado algo que tira el análisis guardado?
+
+        Cambiar el umbral de corte mide distinto, así que lo medido antes
+        deja de valer. Perder 11.000 análisis sin avisar es la peor
+        sorpresa posible: se pregunta primero."""
+        antes = load_user_state()
+        for clave, atributo in self.AJUSTES_DE_ANALISIS.items():
+            var = getattr(self.app, atributo, None)
+            if var is None:
+                continue
+            nuevo, viejo = str(var.get()).strip(), str(antes.get(clave))
+            try:
+                if float(nuevo) == float(viejo):
+                    continue
+            except (TypeError, ValueError):
+                if nuevo == viejo:
+                    continue
+            afectadas = sum(index_params_census().values())
+            if not afectadas:
+                return True
+            return messagebox.askyesno(
+                "Maceta",
+                f"Vas a cambiar cómo se analiza el audio.\n\n"
+                f"Las {afectadas} canciones ya analizadas se midieron con "
+                f"los ajustes de antes, así que aparecerán como «sin "
+                f"analizar» hasta que las vuelvas a analizar (tarda un "
+                f"buen rato).\n\n"
+                f"Si te arrepientes, volviendo al valor anterior las "
+                f"recuperas todas al instante: no se borra nada.\n\n"
+                f"¿Seguir?")
+        return True
+
     def _on_save(self):
+        if not self._invalida_el_analisis():
+            return
         cfg = load_config()
         for key, var in self._cfg_vars.items():
             v = var.get()
@@ -11507,14 +14408,27 @@ class OptionsDialog(tk.Toplevel):
         self._result_var.set("Valores por defecto puestos — pulsa Guardar")
 
 
-COLOR_ESSENTIALS = [
-    ("tree_bg",          "Fondo tabla"),
-    ("tree_fg",          "Texto tabla"),
-    ("tree_selected_bg", "Selección tabla"),
-    ("banner_bg",        "Fondo aviso amarillo"),
-    ("verdict_OK",       "Texto OK"),
-    ("verdict_FAKE",     "Texto FAKE"),
-    ("verdict_LOSSLESS", "Texto LOSSLESS"),
+#: Cómo se agrupan los colores en el editor. Todas las claves de
+#: COLOR_SPEC tienen que estar en alguna sección (hay un test que lo
+#: vigila): un color que no sale en el editor es un color que el usuario
+#: no puede cambiar.
+COLOR_SECTIONS = [
+    ("Tabla de la biblioteca", [
+        "tree_bg", "tree_fg", "tree_selected_bg", "tree_selected_fg",
+        "verdict_OK", "verdict_LOSSLESS", "verdict_FAKE",
+        "verdict_ERROR", "verdict_PENDING",
+    ]),
+    ("Panel de carpetas (izquierda)", [
+        "folder_bg", "folder_fg", "folder_hasfake", "folder_pend",
+        "folder_clean", "folder_sel_bg", "folder_sel_fg",
+    ]),
+    ("Actividad Soulseek", [
+        "act_pendiente", "act_nores", "act_filtered", "act_done",
+        "act_related_bg",
+    ]),
+    ("Resto de la ventana", [
+        "banner_bg", "banner_fg", "now_playing_fg", "status_fg",
+    ]),
 ]
 
 
@@ -11894,6 +14808,137 @@ class BannedPeersDialog(tk.Toplevel):
         self._refresh()
 
 
+class ColumnsDialog(tk.Toplevel):
+    """Qué columnas se ven en cada tabla y en qué orden.
+
+    Una sola ventana para todas: arriba eliges la tabla. Marcar o
+    desmarcar con doble clic o espacio, mover con ↑/↓. Se aplica al
+    vuelo, sin aceptar nada."""
+
+    def __init__(self, app, clave="biblio"):
+        super().__init__(app)
+        self.app = app
+        self.title("Columnas")
+        center_window(self, 480, 540)
+        self.transient(app)
+
+        arriba = ttk.Frame(self, padding=(12, 10, 12, 4))
+        arriba.pack(fill=tk.X)
+        ttk.Label(arriba, text="Tabla:").pack(side=tk.LEFT)
+        disponibles = [k for k in app.TABLAS if app.tabla_de(k) is not None]
+        self._claves = disponibles or [clave]
+        self.tabla_var = tk.StringVar(
+            value=app.TABLAS.get(clave if clave in self._claves
+                                 else self._claves[0]))
+        combo = ttk.Combobox(
+            arriba, textvariable=self.tabla_var, state="readonly", width=32,
+            values=[app.TABLAS[k] for k in self._claves])
+        combo.pack(side=tk.LEFT, padx=8)
+        combo.bind("<<ComboboxSelected>>", lambda _e: self._cambiar_tabla())
+
+        ttk.Label(self, padding=(12, 6), foreground="#555",
+                  wraplength=440, justify="left",
+                  text="Doble clic (o espacio) para mostrar u ocultar una "
+                       "columna. ↑ y ↓ cambian el orden. Se aplica al "
+                       "momento.").pack(fill=tk.X)
+
+        cuerpo = ttk.Frame(self, padding=(12, 0))
+        cuerpo.pack(fill=tk.BOTH, expand=True)
+        self.lista = tk.Listbox(cuerpo, activestyle="none",
+                                font=("TkDefaultFont", 13), height=12)
+        self.lista.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        barra = ttk.Frame(cuerpo, padding=(8, 0))
+        barra.pack(side=tk.LEFT, fill=tk.Y)
+        ttk.Button(barra, text="↑", width=3,
+                   command=lambda: self._mover(-1)).pack(pady=(10, 4))
+        ttk.Button(barra, text="↓", width=3,
+                   command=lambda: self._mover(1)).pack()
+        ttk.Button(barra, text="☑", width=3,
+                   command=self._alternar).pack(pady=(12, 0))
+        self.lista.bind("<Double-1>", lambda _e: self._alternar())
+        self.lista.bind("<space>", lambda _e: (self._alternar(), "break")[1])
+
+        pie = ttk.Frame(self, padding=10)
+        pie.pack(fill=tk.X)
+        ttk.Button(pie, text="Restaurar las de serie",
+                   command=self._restaurar).pack(side=tk.LEFT)
+        ttk.Button(pie, text="Cerrar", command=self.destroy).pack(
+            side=tk.RIGHT)
+
+        self.clave = clave if clave in self._claves else self._claves[0]
+        self._cargar()
+
+    # ---------- estado ----------
+
+    @property
+    def _clave_elegida(self):
+        for k in self._claves:
+            if self.app.TABLAS[k] == self.tabla_var.get():
+                return k
+        return self._claves[0]
+
+    def _cambiar_tabla(self):
+        self.clave = self._clave_elegida
+        self._cargar()
+
+    def _cargar(self):
+        self._orden = [(c, nombre, visible)
+                       for c, nombre, visible in self.app.columnas_de(self.clave)]
+        self._pintar()
+
+    def _pintar(self):
+        seleccion = self.lista.curselection()
+        self.lista.delete(0, tk.END)
+        for _c, nombre, visible in self._orden:
+            self.lista.insert(tk.END, f" {'☑' if visible else '☐'}  {nombre}")
+            if not visible:
+                self.lista.itemconfig(tk.END, foreground="#999")
+        if seleccion and seleccion[0] < self.lista.size():
+            self.lista.selection_set(seleccion[0])
+            self.lista.activate(seleccion[0])
+
+    def _seleccionada(self):
+        sel = self.lista.curselection()
+        return sel[0] if sel else None
+
+    # ---------- acciones ----------
+
+    def _alternar(self):
+        i = self._seleccionada()
+        if i is None:
+            return
+        col, nombre, visible = self._orden[i]
+        if visible and sum(1 for _c, _n, v in self._orden if v) == 1:
+            messagebox.showinfo("Maceta",
+                                "Deja al menos una columna visible.")
+            return
+        self._orden[i] = (col, nombre, not visible)
+        self._pintar()
+        self._aplicar()
+
+    def _mover(self, delta):
+        i = self._seleccionada()
+        if i is None:
+            return
+        j = i + delta
+        if not 0 <= j < len(self._orden):
+            return
+        self._orden[i], self._orden[j] = self._orden[j], self._orden[i]
+        self._pintar()
+        self.lista.selection_clear(0, tk.END)
+        self.lista.selection_set(j)
+        self.lista.activate(j)
+        self._aplicar()
+
+    def _restaurar(self):
+        self.app.aplicar_columnas(self.clave, [])
+        self._cargar()
+
+    def _aplicar(self):
+        self.app.aplicar_columnas(
+            self.clave, [c for c, _n, v in self._orden if v])
+
+
 class ColorEditorDialog(tk.Toplevel):
     """Editor sencillo: cambia un color con un click, se aplica y guarda al
     instante. No hay 'Guardar' ni 'Cerrar' — cambio en vivo."""
@@ -11902,7 +14947,7 @@ class ColorEditorDialog(tk.Toplevel):
         super().__init__(master)
         self.master_app = master
         self.title("🎨 Colores")
-        center_window(self, 380, 330)
+        center_window(self, 460, 620)
         self.transient(master)
 
         ttk.Label(
@@ -11912,19 +14957,45 @@ class ColorEditorDialog(tk.Toplevel):
             foreground="#555", padding=(12, 10),
         ).pack(fill=tk.X)
 
-        body = ttk.Frame(self, padding=(12, 4))
-        body.pack(fill=tk.BOTH, expand=True)
+        # Son 25 colores: la lista va en un canvas con scroll para que
+        # quepan todos sin una ventana del alto de la pantalla.
+        envoltorio = ttk.Frame(self)
+        envoltorio.pack(fill=tk.BOTH, expand=True)
+        lienzo = tk.Canvas(envoltorio, highlightthickness=0, width=420)
+        barra = ttk.Scrollbar(envoltorio, orient="vertical",
+                              command=lienzo.yview)
+        body = ttk.Frame(lienzo, padding=(12, 4))
+        body.bind("<Configure>", lambda _e: lienzo.configure(
+            scrollregion=lienzo.bbox("all")))
+        lienzo.create_window((0, 0), window=body, anchor="nw")
+        lienzo.configure(yscrollcommand=barra.set)
+        lienzo.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        barra.pack(side=tk.RIGHT, fill=tk.Y)
+        lienzo.bind_all(
+            "<MouseWheel>",
+            lambda e: lienzo.yview_scroll(int(-e.delta), "units"))
+
+        etiquetas = {k: l for k, l, _d in COLOR_SPEC}
         self._swatches = {}
-        for i, (key, label) in enumerate(COLOR_ESSENTIALS):
-            ttk.Label(body, text=label, width=24, anchor="w").grid(
-                row=i, column=0, sticky="w", pady=4)
-            sw = tk.Label(body, text="   ", width=6,
-                          bg=master.colors.get(key, "#ffffff"),
-                          relief="raised", borderwidth=1, cursor="hand2")
-            sw.grid(row=i, column=1, padx=6, sticky="w")
-            sw.bind("<Button-1>",
-                    lambda _e, k=key: self._pick(k))
-            self._swatches[key] = sw
+        fila = 0
+        for titulo, claves in COLOR_SECTIONS:
+            ttk.Label(body, text=titulo, font=("TkDefaultFont", 12, "bold")
+                      ).grid(row=fila, column=0, columnspan=2, sticky="w",
+                             pady=(10, 2))
+            fila += 1
+            for key in claves:
+                # "Carpetas — texto" → "texto": la sección ya dice dónde
+                etiqueta = etiquetas.get(key, key).split("—")[-1].strip()
+                ttk.Label(body, text=etiqueta, width=26, anchor="w").grid(
+                    row=fila, column=0, sticky="w", pady=3)
+                sw = tk.Label(body, text="   ", width=6,
+                              bg=master.colors.get(key, "#ffffff"),
+                              relief="raised", borderwidth=1,
+                              cursor="hand2")
+                sw.grid(row=fila, column=1, padx=6, sticky="w")
+                sw.bind("<Button-1>", lambda _e, k=key: self._pick(k))
+                self._swatches[key] = sw
+                fila += 1
 
         btns = ttk.Frame(self, padding=10)
         btns.pack(fill=tk.X, side=tk.BOTTOM)
@@ -11932,6 +15003,15 @@ class ColorEditorDialog(tk.Toplevel):
                    command=self._reset).pack(side=tk.LEFT)
         ttk.Button(btns, text="Cerrar",
                    command=self.destroy).pack(side=tk.RIGHT)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.bind("<Destroy>", self._soltar_rueda, add="+")
+
+    def _soltar_rueda(self, event=None):
+        if event is None or event.widget is self:
+            try:
+                self.unbind_all("<MouseWheel>")
+            except tk.TclError:
+                pass
 
     def _pick(self, key):
         try:
@@ -11954,7 +15034,7 @@ class ColorEditorDialog(tk.Toplevel):
         defaults = {k: d for k, _l, d in COLOR_SPEC}
         self.master_app.colors = defaults
         for key, sw in self._swatches.items():
-            sw.configure(bg=defaults[key])
+            sw.configure(bg=defaults.get(key, "#ffffff"))
         self.master_app._apply_colors()
         save_colors(defaults)
         self.master_app.status.set("Colores restaurados a defaults")
